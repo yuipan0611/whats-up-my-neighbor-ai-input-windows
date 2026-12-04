@@ -436,7 +436,8 @@ public partial class App : Application
     {
         await RequestShutdownAsync(() =>
         {
-            var psi = new ProcessStartInfo(downloadedPath) { UseShellExecute = true };
+            // Never hand the installer the install folder as its working directory; that folder must be movable.
+            var psi = new ProcessStartInfo(downloadedPath) { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(downloadedPath)! };
             psi.ArgumentList.Add("--apply-update");
             psi.ArgumentList.Add("--wait-pid");
             psi.ArgumentList.Add(Environment.ProcessId.ToString());
