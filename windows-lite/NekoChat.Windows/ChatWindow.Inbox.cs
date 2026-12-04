@@ -17,8 +17,14 @@ using NekoChat.Core.Classroom.Transport;
 
 namespace NekoChat.Windows;
 
-internal sealed record InboxRowView(InboxEntry Entry, string State)
+internal sealed record InboxRowView(InboxEntry Entry, string State, bool? Online = null)
 {
+    private static readonly Brush OnlineBrush = Frozen(Color.FromRgb(35, 115, 83)), OfflineDotBrush = Frozen(Color.FromRgb(138, 150, 167)), OfflineTextBrush = Frozen(Color.FromRgb(89, 107, 128));
+    private static Brush Frozen(Color color) { var brush = new SolidColorBrush(color); brush.Freeze(); return brush; }
+    /// <summary>Classroom presence D-38: green online / grey offline, always with words (DESIGN.md State Has Words).</summary>
+    public Visibility DotVisibility => Online is null ? Visibility.Collapsed : Visibility.Visible;
+    public string PresenceText => Online switch { true => "在線", false => "離線", null => "" };
+    public Brush PresenceBrush => Online == true ? OnlineBrush : OfflineTextBrush;
     public string Name => Entry.DisplayName;
     public string Initial => Entry.IsTeacher ? "師" : StringInfoInitial(Entry.DisplayName);
     public ImageSource Avatar => CatArtwork.ResolvePeerAvatar(Entry.PeerId ?? Entry.RosterId, Entry.StudentNumber ?? Entry.DisplayName);
@@ -28,9 +34,9 @@ internal sealed record InboxRowView(InboxEntry Entry, string State)
     public Visibility BadgeVisibility => Entry.TotalUnread > 0 ? Visibility.Visible : Visibility.Collapsed;
     public string Draft => string.IsNullOrEmpty(Entry.Draft?.RawText) ? "" : "有草稿";
     public string AccessibleLabel => $"{Name}，{Student}，{State}，未讀 {Entry.TotalUnread} 則。{Draft}";
-    public Brush DotFill => State == "已安裝／在線" ? new SolidColorBrush(Color.FromRgb(35, 115, 83)) : Brushes.White;
-    public Brush DotStroke => State.Contains("不符", StringComparison.Ordinal) || State.Contains("暫停", StringComparison.Ordinal) ? new SolidColorBrush(Color.FromRgb(145, 96, 21)) : State == "已安裝／在線" ? DotFill : new SolidColorBrush(Color.FromRgb(89, 107, 128));
-    public DoubleCollection DotDash => State.Contains("未知", StringComparison.Ordinal) || State.Contains("未確認", StringComparison.Ordinal) || State.Contains("未驗證", StringComparison.Ordinal) ? new([2, 1]) : new();
+    public Brush DotFill => Online is { } online ? online ? OnlineBrush : OfflineDotBrush : State == "已安裝／在線" ? new SolidColorBrush(Color.FromRgb(35, 115, 83)) : Brushes.White;
+    public Brush DotStroke => Online is not null ? Brushes.White : State.Contains("不符", StringComparison.Ordinal) || State.Contains("暫停", StringComparison.Ordinal) ? new SolidColorBrush(Color.FromRgb(145, 96, 21)) : State == "已安裝／在線" ? DotFill : new SolidColorBrush(Color.FromRgb(89, 107, 128));
+    public DoubleCollection DotDash => Online is not null ? new() : State.Contains("未知", StringComparison.Ordinal) || State.Contains("未確認", StringComparison.Ordinal) || State.Contains("未驗證", StringComparison.Ordinal) ? new([2, 1]) : new();
     private static string StringInfoInitial(string name) => name.Length == 0 ? "?" : System.Globalization.StringInfo.GetNextTextElement(name);
 }
 
@@ -104,6 +110,8 @@ public partial class ChatWindow
         var policy = await runtime.Worker.Run(s => s.GetReadReceiptPolicy());
         ReadReceiptToggle.IsChecked = policy.Enabled;
         if (runtime.Presence is { } presence) presence.StateChanged += PresenceChanged;
+        if (runtime.ClassroomPresence is { } classroomPresence) classroomPresence.StateChanged += ClassroomPresenceChanged;
+        PresencePrivacyHelp.Visibility = runtime.ClassroomPresence is null ? Visibility.Collapsed : Visibility.Visible;
         await BootstrapClassRosterAsync();
         await SyncTeacherProjectionAsync();
         await RefreshInboxAsync();
@@ -112,9 +120,34 @@ public partial class ChatWindow
     internal void ShowDataFailure(Exception error) => ShowDataFailure(DiagnosticMessage(DiagnosticFault.FromException(error)));
     internal void ShowDataFailure(string message)
     { StorageStatus.Text = message; ReloadData.Visibility = Visibility.Visible; UpdateComposer(); }
-    internal void DetachRuntime() { ++_teacherFilesRequest; _pairingWindow?.CloseSafely(); _pairingSelection = null; if (_runtime?.Presence is { } presence) presence.StateChanged -= PresenceChanged; _runtime = null; ResetRecipientProtocolHints(); ArchivedIdentityPanel.Visibility = Visibility.Collapsed; _receiverRunning = false; ReceiverStatus.Text = "接收暫停，等待本機資料就緒。"; RefreshPairingControls(); UpdateComposer(); }
+    internal void DetachRuntime() { ++_teacherFilesRequest; _pairingWindow?.CloseSafely(); _pairingSelection = null; if (_runtime?.Presence is { } presence) presence.StateChanged -= PresenceChanged; if (_runtime?.ClassroomPresence is { } classroomPresence) { classroomPresence.StateChanged -= ClassroomPresenceChanged; classroomPresence.SetView(false, [], null); } _runtime = null; ResetRecipientProtocolHints(); ArchivedIdentityPanel.Visibility = Visibility.Collapsed; _receiverRunning = false; ReceiverStatus.Text = "接收暫停，等待本機資料就緒。"; RefreshPairingControls(); UpdateComposer(); }
     internal void DataChanged() { if (!_stopping) _ = RefreshInboxAsync(refreshHistory: true); }
     private void PresenceChanged() => Dispatcher.BeginInvoke(new Action(() => { if (!_stopping) { ApplyInboxFilter(); UpdateHeader(); } }));
+    private void ClassroomPresenceChanged() => Dispatcher.BeginInvoke(new Action(() => { if (!_stopping) RefreshPresenceRows(); }));
+    private void RefreshPresenceRows()
+    {
+        if (!_initializedInbox || _snapshot is null) return;
+        _changingSelection = true;
+        try
+        {
+            for (int i = 0; i < _inbox.Count; i++)
+            {
+                var fresh = RowOf(_inbox[i].Entry);
+                if (fresh == _inbox[i]) continue;
+                bool selected = ReferenceEquals(InboxList.SelectedItem, _inbox[i]);
+                _inbox[i] = fresh;
+                if (selected) InboxList.SelectedItem = fresh;
+            }
+            if (TeachersList.ItemsSource is InboxRowView[] teachers && teachers.Select(t => RowOf(t.Entry)).ToArray() is var updated && !updated.SequenceEqual(teachers))
+            {
+                bool selected = TeachersList.SelectedItem is not null;
+                TeachersList.ItemsSource = updated;
+                if (selected) TeachersList.SelectedItem = updated.FirstOrDefault(e => e.Entry.Id == _selected?.Id);
+            }
+        }
+        finally { _changingSelection = false; }
+        UpdateHeader();
+    }
     private async Task RefreshInboxAsync(bool refreshHistory = false, bool waitForCompletion = false)
     {
         if (_runtime is null || _stopping) return;
@@ -172,7 +205,8 @@ public partial class ChatWindow
             if (entry.Blocked) return "已封鎖，歷史唯讀";
             if (entry.Removed) return "已從名單移除，不能發送，可查看對話";
             if (entry.Endpoint is null) return "未設定位址";
-            return entry.LegacyUnread > 0 ? "舊版訊息・在線狀態待確認" : "在線狀態待確認";
+            string online = OnlineOf(entry) == true ? "在線" : "離線";
+            return entry.LegacyUnread > 0 ? "舊版訊息・" + online : online;
         }
         if (entry.Pairing is PairingState.Suspended) return "配對已暫停，請重新核對身分";
         if (entry.Pairing is PairingState.Revoked) return "配對已撤銷";
@@ -184,6 +218,10 @@ public partial class ChatWindow
         if (presence is { Installed: NekoChat.Core.Presence.InstalledStatus.ConfirmedInstalled }) return "已安裝／在線未知";
         return entry.Pairing == PairingState.Paired ? "已配對／在線未知" : entry.PeerId is null && entry.LegacyUnread > 0 ? "舊版・未驗證" : "尚未確認身分與 App 狀態";
     }
+    /// <summary>D-38 PS-08/PS-12: a dot only for reachable contacts in product mode; blocked, removed and address-less rows keep their text.</summary>
+    private bool? OnlineOf(InboxEntry entry) =>
+        _runtime is { ArchivedIdentityFixture: false, ClassroomPresence: { } presence } && !entry.Blocked && !entry.Removed && entry.Endpoint is { } ip ? presence.IsOnline(ip) : null;
+    private InboxRowView RowOf(InboxEntry entry) => new(entry, StateOf(entry), OnlineOf(entry));
     private void ApplyInboxFilter()
     {
         if (!_initializedInbox || _snapshot is null) return;
@@ -193,10 +231,10 @@ public partial class ChatWindow
         _changingSelection = true;
         try
         {
-            TeachersList.ItemsSource = _snapshot.Entries.Where(e => e.IsTeacher&&!e.Removed&&!e.Blocked).Select(e => new InboxRowView(e, StateOf(e))).ToArray();
+            TeachersList.ItemsSource = _snapshot.Entries.Where(e => e.IsTeacher&&!e.Removed&&!e.Blocked).Select(RowOf).ToArray();
             TeachersList.SelectedItem = _showTeacherFiles ? null : TeachersList.Items.OfType<InboxRowView>().FirstOrDefault(e => e.Entry.Id == _selected?.Id);
             SetTeacherButton.Visibility = _snapshot.Entries.Any(e => e.IsTeacher && !e.Removed&&!e.Blocked) ? Visibility.Collapsed : Visibility.Visible;
-            _inbox.Clear(); foreach (var entry in entries) _inbox.Add(new(entry, StateOf(entry)));
+            _inbox.Clear(); foreach (var entry in entries) _inbox.Add(RowOf(entry));
             InboxList.SelectedItem = _showTeacherFiles ? null : _inbox.FirstOrDefault(e => e.Entry.Id == _selected?.Id);
         }
         finally { _changingSelection = false; }
@@ -355,12 +393,13 @@ public partial class ChatWindow
         if (_showTeacherFiles) { ConversationTitle.Text = "課堂檔案"; ConversationMeta.Text = "全班共用 · 老師與同學都能分享"; TrustBanner.Visibility = Visibility.Collapsed; return; }
         ConversationTitle.Text = _selected?.DisplayName ?? "選擇一位同學";
         ConversationMeta.Text = _selected is { } entry ? entry.Removed || entry.Blocked || entry.Endpoint is null ? StateOf(entry) :
-            entry.DisplayName == entry.Endpoint ? (entry.IsTeacher ? "老師" : "同學") + " · 一對一聊天" : entry.Endpoint : "對話紀錄保存在本機";
+            PresencePrefix(entry) + (entry.DisplayName == entry.Endpoint ? (entry.IsTeacher ? "老師" : "同學") + " · 一對一聊天" : entry.Endpoint) : "對話紀錄保存在本機";
         bool legacy = CurrentRecipientIsLegacy;
         TrustBanner.Visibility = legacy || History.Rows.Any(r => r.Legacy) ? Visibility.Visible : Visibility.Collapsed;
         TrustBannerText.Text = legacy ? MessageLimitPolicy.LegacyTooLargeNotice + "。傳送前會重新確認版本；舊版確認不代表已儲存或已讀。" :
             _runtime?.ArchivedIdentityFixture == true ? "含舊版・未驗證訊息；位址或名單名稱不代表身分。" : "含舊版訊息；舊版確認不代表對方已儲存或已讀。";
     }
+    private string PresencePrefix(InboxEntry entry) => OnlineOf(entry) switch { true => "在線 · ", false => "離線 · ", null => "" };
     private async Task LoadHistoryAsync(bool older, bool reset, long? focusSequence = null)
     {
         if (_runtime is null || _selected is not { } entry) return;
@@ -489,14 +528,23 @@ public partial class ChatWindow
     }
     private void UpdatePresenceView()
     {
-        if (_runtime?.Presence is not { } service) return;
+        if (_runtime is null || _runtime.Presence is null && _runtime.ClassroomPresence is null) return;
         var viewport = new Rect(0, 0, InboxList.ActualWidth, InboxList.ActualHeight);
-        var rows = _inbox.Where(r => r.Entry.RosterId is not null && InboxList.ItemContainerGenerator.ContainerFromItem(r) is FrameworkElement c && c.IsVisible &&
-            Rect.Intersect(viewport, c.TransformToAncestor(InboxList).TransformBounds(new Rect(c.RenderSize))) is { IsEmpty: false, Height: > 0 }).Select(r => r.Entry.RosterId!).ToArray();
-        if (rows.Length == 0)
-            rows = _inbox.Where(r => r.Entry.RosterId is not null).Select(r => r.Entry.RosterId!).ToArray();
-        service.SetView(IsVisible && WindowState != WindowState.Minimized && SettingsPane.Visibility != Visibility.Visible, rows, _selected?.RosterId);
+        var visible = _inbox.Where(r => InboxList.ItemContainerGenerator.ContainerFromItem(r) is FrameworkElement c && c.IsVisible &&
+            Rect.Intersect(viewport, c.TransformToAncestor(InboxList).TransformBounds(new Rect(c.RenderSize))) is { IsEmpty: false, Height: > 0 }).ToArray();
+        if (visible.Length == 0) visible = _inbox.ToArray();
+        bool active = !_stopping && IsVisible && WindowState != WindowState.Minimized && SettingsPane.Visibility != Visibility.Visible;
+        if (_runtime.Presence is { } service)
+            service.SetView(active, visible.Where(r => r.Entry.RosterId is not null).Select(r => r.Entry.RosterId!).ToArray(), _selected?.RosterId);
+        // D-38 PS-06/PS-08/PS-09: visible students plus the pinned teacher rows; blocked, removed and address-less rows are never probed.
+        if (_runtime.ClassroomPresence is { } classroom)
+        {
+            var teachers = TeachersList.ItemsSource as InboxRowView[] ?? [];
+            var endpoints = visible.Concat(teachers).Where(r => r.Online is not null).Select(r => r.Entry.Endpoint!).Distinct(StringComparer.Ordinal).ToArray();
+            classroom.SetView(active, endpoints, _selected is { } selected && OnlineOf(selected) is not null ? selected.Endpoint : null);
+        }
     }
+    private void InboxScrolled(object sender, ScrollChangedEventArgs e) { if (_initializedInbox && e.VerticalChange != 0) UpdatePresenceView(); }
     private void ShellSizeChanged(object sender, SizeChangedEventArgs e) { if (_initializedInbox) { UpdateShellLayout(); ViewChanged(); } }
     private void UpdateShellLayout()
     {

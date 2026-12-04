@@ -164,6 +164,7 @@ public partial class ChatWindow
         await FlushForExitAsync(); _stopping = true; Interlocked.Increment(ref _viewGeneration);
         _runtime?.Reads.Update(new(null, false, false, true, false));
         if (_runtime?.Presence is { } presence) { presence.StateChanged -= PresenceChanged; presence.SetView(false, [], null); }
+        if (_runtime?.ClassroomPresence is { } classroomPresence) { classroomPresence.StateChanged -= ClassroomPresenceChanged; classroomPresence.SetView(false, [], null); }
         UpdateComposer();
     }
     internal void BeginClosing() { _closingRequested = true; _pairingWindow?.CloseSafely(); if (_runtime is not null) _ = _runtime.InvalidatePairingAsync("owner_closing"); IsEnabled = false; _saveTimer.Stop(); _readTimer.Stop(); _userOpened = false; ViewChanged(); UpdateComposer(); }

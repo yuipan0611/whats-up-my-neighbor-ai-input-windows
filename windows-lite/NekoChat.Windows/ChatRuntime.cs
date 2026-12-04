@@ -50,6 +50,9 @@ internal sealed class ChatRuntime : IAsyncDisposable
     private void RefreshOutboxSnapshot() => Volatile.Write(ref _outboxSnapshot, _store.ListOutbox().ToDictionary(row => row.MessageId, StringComparer.Ordinal));
     internal DirectLanListener Listener { get; }
     internal PresenceService? Presence { get; }
+    /// <summary>Product (classroom) green/grey presence, spec D-38. Null in the archived signed fixture.</summary>
+    internal ClassroomPresenceService? ClassroomPresence { get; }
+    private readonly ClassroomHelloProber? _presenceProber;
     internal ReadReceiptService? Receipts { get; }
     internal ClassroomReceiptService? ClassroomReceipts { get; }
     internal IdentityRecoveryFlow? IdentityRecovery { get; }
@@ -164,6 +167,16 @@ internal sealed class ChatRuntime : IAsyncDisposable
         ClassroomReceipts = new ClassroomReceiptService(store, ClassroomSender, receiptPort, ownIpResolver: target => ResolveLocalEndpointIp(target, receiptPort));
         ClassroomReceipts.Diagnostic += code => diagnostics.Record(DiagnosticStage.SendConfirm, DiagnosticOutcome.Failed, DiagnosticFault.FromReason(code).Code);
         ClassroomReceipts.ReceiptsChanged += () => DataChanged?.Invoke();
+        if (!ArchivedIdentityFixture)
+        {
+            _presenceProber = new ClassroomHelloProber();
+            var presence = ClassroomPresence = new ClassroomPresenceService(_presenceProber, receiptPort);
+            // PS-05: the store event already excludes blocked sources; a successful send hello also proves the peer is running.
+            store.ClassroomCommunicationSucceeded += presence.ObserveSuccess;
+            ClassroomSender.CommunicationSucceeded += presence.ObserveSuccess;
+            // PS-10: only queued sends and pending receipts to that IP; unconfirmed attempts still need a manual retry.
+            presence.CameOnline += ip => { _store.WakeOutboxTarget(ip); ClassroomReceipts?.Rearm(ip); };
+        }
         _maintenance = Task.Run(MaintainBackups);
     }
     internal Task<VisibleReadResult> ReadThroughAsync(ClassroomPrincipalKey principal, LegacyHistoryScope? legacy, long sequence, bool isLegacy, VisibleReadContext context, Func<bool> current) =>
@@ -233,7 +246,7 @@ internal sealed class ChatRuntime : IAsyncDisposable
             Outbox.Changed += () => { try { RefreshOutboxSnapshot(); } catch (Exception error) { OutboxFailure = "待送儲存暫停：請稍後重試或匯出診斷。（" + DiagnosticFault.FromException(error).DisplayCode + "）"; Diagnostics.Record(DiagnosticStage.OutboxRecovery, DiagnosticOutcome.Failed, error: error); } DataChanged?.Invoke(); };
             Outbox.Failed += error => { OutboxFailure = "待送儲存暫停：請稍後重試或匯出診斷。（" + DiagnosticFault.FromException(error).DisplayCode + "）"; Diagnostics.Record(DiagnosticStage.OutboxRecovery, DiagnosticOutcome.Failed, error: error); DataChanged?.Invoke(); };
             Outbox.Recovered += () => { OutboxFailure = null; DataChanged?.Invoke(); };
-        } if (!IsolatedData || sharedNetwork) ClassroomFiles?.Start(); Presence?.Start(); Receipts?.Start(); ClassroomReceipts?.Start(); }
+        } if (!IsolatedData || sharedNetwork) ClassroomFiles?.Start(); Presence?.Start(); ClassroomPresence?.Start(); Receipts?.Start(); ClassroomReceipts?.Start(); }
     internal Task<V2SendResult> SendAsync(PreparedSend send, string endpoint, int port, string conversation, DraftEditBuffer buffer, DraftWriteSnapshot sent)
     {
         lock (_gate)
@@ -360,9 +373,9 @@ internal sealed class ChatRuntime : IAsyncDisposable
         Interlocked.Increment(ref _wireGeneration);
         lock (_gate) return _pairingDrain = Pairing?.InvalidateAsync(reason) ?? Task.CompletedTask;
     }
-    internal void ResetAfterResume() { Outbox?.Wake(); _ = InvalidatePairingAsync("resume"); Presence?.ResetAfterResume(); Receipts?.ResetAfterResume(); ClassroomReceipts?.ResetAfterResume(); }
+    internal void ResetAfterResume() { Outbox?.Wake(); _ = InvalidatePairingAsync("resume"); Presence?.ResetAfterResume(); ClassroomPresence?.ResetAfterResume(); Receipts?.ResetAfterResume(); ClassroomReceipts?.ResetAfterResume(); }
     internal async Task StopReceivingAsync()
-    { if (Outbox is { } outbox) { Outbox = null; await outbox.DisposeAsync().ConfigureAwait(false); } var pairingDrain = InvalidatePairingAsync("receiver_stopped"); await _lifetime.CancelAsync().ConfigureAwait(false); await pairingDrain.ConfigureAwait(false); await Listener.DisposeAsync().ConfigureAwait(false); if (ClassroomFiles is not null) await ClassroomFiles.DisposeAsync().ConfigureAwait(false); if (Attachments is not null) await Attachments.DisposeAsync().ConfigureAwait(false); if (Presence is not null) await Presence.DisposeAsync().ConfigureAwait(false); if (Receipts is not null) await Receipts.DisposeAsync().ConfigureAwait(false); if (ClassroomReceipts is not null) await ClassroomReceipts.DisposeAsync().ConfigureAwait(false); await _maintenance.ConfigureAwait(false); }
+    { if (Outbox is { } outbox) { Outbox = null; await outbox.DisposeAsync().ConfigureAwait(false); } var pairingDrain = InvalidatePairingAsync("receiver_stopped"); await _lifetime.CancelAsync().ConfigureAwait(false); await pairingDrain.ConfigureAwait(false); await Listener.DisposeAsync().ConfigureAwait(false); if (ClassroomFiles is not null) await ClassroomFiles.DisposeAsync().ConfigureAwait(false); if (Attachments is not null) await Attachments.DisposeAsync().ConfigureAwait(false); if (Presence is not null) await Presence.DisposeAsync().ConfigureAwait(false); if (ClassroomPresence is { } classroomPresence) { _store.ClassroomCommunicationSucceeded -= classroomPresence.ObserveSuccess; ClassroomSender.CommunicationSucceeded -= classroomPresence.ObserveSuccess; await classroomPresence.DisposeAsync().ConfigureAwait(false); } _presenceProber?.Dispose(); if (Receipts is not null) await Receipts.DisposeAsync().ConfigureAwait(false); if (ClassroomReceipts is not null) await ClassroomReceipts.DisposeAsync().ConfigureAwait(false); await _maintenance.ConfigureAwait(false); }
     internal async Task DrainNetworkAsync()
     { Task[] network; lock (_gate) network = _network.ToArray(); await Task.WhenAll(network).ConfigureAwait(false); }
     public ValueTask DisposeAsync()

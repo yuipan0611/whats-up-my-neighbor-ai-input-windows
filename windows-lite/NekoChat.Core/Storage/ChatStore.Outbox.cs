@@ -197,4 +197,10 @@ public sealed partial class ChatStore
         int changed = ctx.Exec("UPDATE ClassroomOutbox SET nextAttemptUtc=@now WHERE state='queued'", ("@now", ctx.NowUtc));
         return (changed, changed > 0);
     });
+
+    /// <summary>Presence PS-10: retry queued sends to one IP now. Unconfirmed/failed attempts are never re-sent here.</summary>
+    public int WakeOutboxTarget(string targetIp) => Write("outbox-wake", ctx => {
+        int changed = ctx.Exec("UPDATE ClassroomOutbox SET nextAttemptUtc=@now WHERE state='queued' AND targetIp=@ip AND nextAttemptUtc>@now", ("@now", ctx.NowUtc), ("@ip", targetIp));
+        return (changed, changed > 0);
+    });
 }

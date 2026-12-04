@@ -99,7 +99,7 @@ public sealed class ClassroomSender
         }
     }
 
-    private static readonly byte[] ExactLegacyBody = "{\"error\":\"empty_text\"}"u8.ToArray();
+    internal static readonly byte[] ExactLegacyBody = "{\"error\":\"empty_text\"}"u8.ToArray();
 
     public async Task<ClassroomSendResult> SendPreparedAsync(ClassroomPreparedSend prepared, int port, string ownIp, Func<bool> stillCurrent, CancellationToken cancellation = default)
     {
