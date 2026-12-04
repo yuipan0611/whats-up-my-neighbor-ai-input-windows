@@ -53,6 +53,9 @@ internal sealed class ChatRuntime : IAsyncDisposable
     /// <summary>Product (classroom) green/grey presence, spec D-38. Null in the archived signed fixture.</summary>
     internal ClassroomPresenceService? ClassroomPresence { get; }
     private readonly ClassroomHelloProber? _presenceProber;
+    private readonly object _presenceWakeGate = new();
+    private Task _presenceWake = Task.CompletedTask;
+    private bool _presenceWakeStopped;
     internal ReadReceiptService? Receipts { get; }
     internal ClassroomReceiptService? ClassroomReceipts { get; }
     internal IdentityRecoveryFlow? IdentityRecovery { get; }
@@ -175,9 +178,23 @@ internal sealed class ChatRuntime : IAsyncDisposable
             store.ClassroomCommunicationSucceeded += presence.ObserveSuccess;
             ClassroomSender.CommunicationSucceeded += presence.ObserveSuccess;
             // PS-10: only queued sends and pending receipts to that IP; unconfirmed attempts still need a manual retry.
-            presence.CameOnline += ip => { _store.WakeOutboxTarget(ip); ClassroomReceipts?.Rearm(ip); };
+            // CameOnline can fire on the listener's hello/ACK path, so the SQLite write runs later on a serialized background chain.
+            presence.CameOnline += QueuePresenceWake;
         }
         _maintenance = Task.Run(MaintainBackups);
+    }
+    private void QueuePresenceWake(string ip)
+    {
+        lock (_presenceWakeGate)
+        {
+            if (_presenceWakeStopped) return;
+            _presenceWake = _presenceWake.ContinueWith(_ => WakeAfterPresence(ip), CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+        }
+    }
+    private void WakeAfterPresence(string ip)
+    {
+        try { _store.WakeOutboxTarget(ip); ClassroomReceipts?.Rearm(ip); }
+        catch (Exception) { /* best effort: the normal outbox and receipt back-off still applies */ }
     }
     internal Task<VisibleReadResult> ReadThroughAsync(ClassroomPrincipalKey principal, LegacyHistoryScope? legacy, long sequence, bool isLegacy, VisibleReadContext context, Func<bool> current) =>
         Worker.Run(_ => _store.MarkClassroomReadThrough(principal, legacy, sequence, isLegacy, context, current));
@@ -375,7 +392,7 @@ internal sealed class ChatRuntime : IAsyncDisposable
     }
     internal void ResetAfterResume() { Outbox?.Wake(); _ = InvalidatePairingAsync("resume"); Presence?.ResetAfterResume(); ClassroomPresence?.ResetAfterResume(); Receipts?.ResetAfterResume(); ClassroomReceipts?.ResetAfterResume(); }
     internal async Task StopReceivingAsync()
-    { if (Outbox is { } outbox) { Outbox = null; await outbox.DisposeAsync().ConfigureAwait(false); } var pairingDrain = InvalidatePairingAsync("receiver_stopped"); await _lifetime.CancelAsync().ConfigureAwait(false); await pairingDrain.ConfigureAwait(false); await Listener.DisposeAsync().ConfigureAwait(false); if (ClassroomFiles is not null) await ClassroomFiles.DisposeAsync().ConfigureAwait(false); if (Attachments is not null) await Attachments.DisposeAsync().ConfigureAwait(false); if (Presence is not null) await Presence.DisposeAsync().ConfigureAwait(false); if (ClassroomPresence is { } classroomPresence) { _store.ClassroomCommunicationSucceeded -= classroomPresence.ObserveSuccess; ClassroomSender.CommunicationSucceeded -= classroomPresence.ObserveSuccess; await classroomPresence.DisposeAsync().ConfigureAwait(false); } _presenceProber?.Dispose(); if (Receipts is not null) await Receipts.DisposeAsync().ConfigureAwait(false); if (ClassroomReceipts is not null) await ClassroomReceipts.DisposeAsync().ConfigureAwait(false); await _maintenance.ConfigureAwait(false); }
+    { if (Outbox is { } outbox) { Outbox = null; await outbox.DisposeAsync().ConfigureAwait(false); } var pairingDrain = InvalidatePairingAsync("receiver_stopped"); await _lifetime.CancelAsync().ConfigureAwait(false); await pairingDrain.ConfigureAwait(false); await Listener.DisposeAsync().ConfigureAwait(false); if (ClassroomFiles is not null) await ClassroomFiles.DisposeAsync().ConfigureAwait(false); if (Attachments is not null) await Attachments.DisposeAsync().ConfigureAwait(false); if (Presence is not null) await Presence.DisposeAsync().ConfigureAwait(false); if (ClassroomPresence is { } classroomPresence) { _store.ClassroomCommunicationSucceeded -= classroomPresence.ObserveSuccess; ClassroomSender.CommunicationSucceeded -= classroomPresence.ObserveSuccess; await classroomPresence.DisposeAsync().ConfigureAwait(false); Task wake; lock (_presenceWakeGate) { _presenceWakeStopped = true; wake = _presenceWake; } await wake.ConfigureAwait(false); } _presenceProber?.Dispose(); if (Receipts is not null) await Receipts.DisposeAsync().ConfigureAwait(false); if (ClassroomReceipts is not null) await ClassroomReceipts.DisposeAsync().ConfigureAwait(false); await _maintenance.ConfigureAwait(false); }
     internal async Task DrainNetworkAsync()
     { Task[] network; lock (_gate) network = _network.ToArray(); await Task.WhenAll(network).ConfigureAwait(false); }
     public ValueTask DisposeAsync()

@@ -69,6 +69,8 @@ public sealed class ClassroomPresenceController
             var row = Get(ip, now);
             bool newlyActive = active && (!_active || !_visible.Contains(ip) || (ip == currentIp) != (ip == _current));
             if (!newlyActive) continue;
+            // PS-06: scrolling or reselecting a contact that already failed three times keeps its 120s back-off.
+            if (row.Failures >= FailuresBeforeSlow && row.NextDue > now) continue;
             bool selected = ip == currentIp;
             if (row.LastSuccess is { } seen && Elapsed(seen, now) < Interval(selected))
                 row.NextDue = seen + Ticks(Interval(selected));
@@ -126,7 +128,8 @@ public sealed class ClassroomPresenceController
         bool wasOnline = IsOnline(ip, row, now);
         row.LastSuccess = now; row.Failures = 0;
         long next = now + Ticks(Jitter(Interval(ip == _current)));
-        if (row.Ticket is null && row.NextDue < next) row.NextDue = next;
+        // A fresh success replaces any slow (120s) back-off so a peer that is still online is re-checked before its TTL ends.
+        if (row.Ticket is null) row.NextDue = next;
         Trim();
         return !wasOnline;
     }
@@ -267,6 +270,7 @@ public sealed class ClassroomPresenceService : IAsyncDisposable
     private readonly long[] _counts = new long[Enum.GetValues<ClassroomProbeOutcome>().Length];
     private IReadOnlySet<string> _published = new HashSet<string>(StringComparer.Ordinal);
     private Task _loop = Task.CompletedTask;
+    private Task? _disposal;
     private bool _started, _stopping;
     private int _maxObservedInFlight;
 
@@ -380,15 +384,23 @@ public sealed class ClassroomPresenceService : IAsyncDisposable
         try { handler?.Invoke(ip); } catch (Exception) { /* waking outbox/receipts is best effort */ }
     }
 
-    public async ValueTask DisposeAsync()
+    /// <summary>Every caller, including a concurrent second one, returns only after probes and their callbacks have finished.</summary>
+    public ValueTask DisposeAsync()
     {
-        Task[] running;
         lock (_gate)
         {
-            if (_stopping) return;
-            _stopping = true;
-            running = _running.ToArray();
+            if (_disposal is null)
+            {
+                _stopping = true;
+                _disposal = DisposeCoreAsync(_running.ToArray());
+            }
+            return new ValueTask(_disposal);
         }
+    }
+
+    private async Task DisposeCoreAsync(Task[] running)
+    {
+        await Task.Yield();
         await _lifetime.CancelAsync().ConfigureAwait(false);
         try { await _loop.ConfigureAwait(false); } catch (OperationCanceledException) { }
         try { await Task.WhenAll(running).ConfigureAwait(false); } catch (Exception) { }

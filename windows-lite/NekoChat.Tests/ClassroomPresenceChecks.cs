@@ -124,6 +124,21 @@ internal static class ClassroomPresenceChecks
         var revived = slow.TakeDue(4).Single();
         check(slow.Complete(revived, ClassroomProbeOutcome.Online), "a slowed row turns green as soon as it answers");
 
+        var backoff = new ClassroomPresenceController(clock, () => 0.5);
+        backoff.SetView(true, [], third);
+        for (int i = 0; i < ClassroomPresenceController.FailuresBeforeSlow; i++)
+        {
+            backoff.Complete(backoff.TakeDue(4).Single(), ClassroomProbeOutcome.Refused);
+            if (i < ClassroomPresenceController.FailuresBeforeSlow - 1) clock.Advance(TimeSpan.FromSeconds(15));
+        }
+        backoff.SetView(true, [other], null);
+        backoff.SetView(true, [third], third);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        check(backoff.TakeDue(4).All(t => t.Ip != third), "PS-06 scrolling away and back or reselecting keeps the 120s back-off");
+        check(backoff.ObserveSuccess(third), "passive success after three failures turns the row green");
+        clock.Advance(TimeSpan.FromSeconds(15.1));
+        check(backoff.TakeDue(4).Any(t => t.Ip == third), "a passive success replaces the 120s back-off with the normal interval");
+
         // PS-05 passive evidence.
         var passive = new ClassroomPresenceController(clock, () => 0.5);
         check(passive.ObserveSuccess(other) && passive.IsOnline(other), "PS-05 a peer reaching us turns it green without a probe");
@@ -205,6 +220,8 @@ internal static class ClassroomPresenceChecks
         check(prober.MaxRunning == ClassroomPresenceService.MaxInFlight && service.MaxObservedInFlight == ClassroomPresenceService.MaxInFlight, "at most four probes run at once");
         prober.Gate.SetResult();
         await WaitFor(() => ips.All(service.IsOnline), "all green");
+        // CameOnline is raised after the service lock is released, so wait for the last callback instead of racing it.
+        await WaitFor(() => { lock (cameOnline) return cameOnline.Count >= ips.Length; }, "all CameOnline callbacks");
         check(Volatile.Read(ref changed) > 0, "StateChanged raised when the green set changes");
         lock (cameOnline) check(cameOnline.OrderBy(ip => ip).SequenceEqual(ips.OrderBy(ip => ip)), "PS-10 CameOnline fires once per grey-to-green peer");
         check(service.Count(ClassroomProbeOutcome.Online) == ips.Length, "PS-15 outcomes are counted by class only");
@@ -225,6 +242,8 @@ internal static class ClassroomPresenceChecks
         check(!service.IsOnline("192.168.80.50"), "a prober bug counts as a failure, never green");
         prober.Throw = false;
 
+        await DisposeWaitsForCallbacks(check);
+
         prober.Gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
         service.SetView(true, ["192.168.80.60"], "192.168.80.60");
         clock.Advance(TimeSpan.FromSeconds(200));
@@ -233,6 +252,27 @@ internal static class ClassroomPresenceChecks
         check(await Task.WhenAny(dispose, Task.Delay(5000)) == dispose, "dispose cancels probes in flight and returns");
         service.ObserveSuccess("192.168.80.61");
         check(!service.IsOnline("192.168.80.61"), "a disposed service ignores late observations");
+    }
+
+    /// <summary>A second, concurrent DisposeAsync must not return while a probe callback from the first is still running.</summary>
+    private static async Task DisposeWaitsForCallbacks(Action<bool, string> check)
+    {
+        var prober = new FakeProber();
+        prober.Outcomes["192.168.81.1"] = ClassroomProbeOutcome.Online;
+        var service = new ClassroomPresenceService(prober, 8768, new ManualClock(), () => 0.0) { TickInterval = TimeSpan.FromMilliseconds(10) };
+        using var inCallback = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        service.CameOnline += _ => { inCallback.Set(); release.Wait(TimeSpan.FromSeconds(10)); };
+        service.Start();
+        service.SetView(true, ["192.168.81.1"], null);
+        check(inCallback.Wait(TimeSpan.FromSeconds(10)), "probe reached its CameOnline callback");
+        var first = service.DisposeAsync().AsTask();
+        var second = service.DisposeAsync().AsTask();
+        await Task.Delay(200);
+        check(!first.IsCompleted && !second.IsCompleted, "neither disposer returns while a callback is still running");
+        release.Set();
+        check(await Task.WhenAny(Task.WhenAll(first, second), Task.Delay(5000)) != null && first.IsCompletedSuccessfully && second.IsCompletedSuccessfully,
+            "both disposers return after the callback finishes");
     }
 
     private static async Task ProberChecks(Action<bool, string> check)
@@ -415,6 +455,14 @@ internal static class ClassroomPresenceChecks
             store.FinishOutbox(a, false, false, "rejected");
             check(store.WakeOutboxTarget("192.168.90.5") == 0 && store.ListOutbox().Single(x => x.MessageId == a).State == "failed", "PS-10 a failed (manual) item is never re-sent by going green");
             check(store.WakeOutboxTarget("192.168.90.77") == 0, "wake for a peer with no queue is a no-op");
+
+            // Lost ACK: the attempt is unconfirmed (the peer may already have it) and the outbox row is back in queued with back-off.
+            var uncertain = ClassroomPrincipalKey.ForSourceIp("192.168.90.7");
+            string c = Queue(uncertain, "C");
+            check(store.ClaimOutbox(c, true) is not null, "claim for lost-ACK setup");
+            store.FinishOutbox(c, false, true, "lost_ack");
+            check(store.ListOutbox().Single(x => x.MessageId == c).State == "queued" && store.ClaimOutbox(c) is null, "lost-ACK item waits on back-off");
+            check(store.WakeOutboxTarget("192.168.90.7") == 0 && store.ClaimOutbox(c) is null, "PS-10 going green never fast-tracks an unconfirmed message");
         }
         finally { try { Directory.Delete(root, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
     }

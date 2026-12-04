@@ -198,9 +198,13 @@ public sealed partial class ChatStore
         return (changed, changed > 0);
     });
 
-    /// <summary>Presence PS-10: retry queued sends to one IP now. Unconfirmed/failed attempts are never re-sent here.</summary>
+    /// <summary>
+    /// Presence PS-10: retry queued sends to one IP now. A queued message whose last attempt is <c>unconfirmed</c> (the peer may
+    /// already have it, e.g. lost ACK) is left on its normal back-off; failed/cancelled rows are never touched.
+    /// </summary>
     public int WakeOutboxTarget(string targetIp) => Write("outbox-wake", ctx => {
-        int changed = ctx.Exec("UPDATE ClassroomOutbox SET nextAttemptUtc=@now WHERE state='queued' AND targetIp=@ip AND nextAttemptUtc>@now", ("@now", ctx.NowUtc), ("@ip", targetIp));
+        int changed = ctx.Exec("UPDATE ClassroomOutbox SET nextAttemptUtc=@now WHERE state='queued' AND targetIp=@ip AND nextAttemptUtc>@now" +
+            " AND NOT EXISTS(SELECT 1 FROM ClassroomAttempt a WHERE a.messageId=ClassroomOutbox.messageId AND a.attemptState='unconfirmed')", ("@now", ctx.NowUtc), ("@ip", targetIp));
         return (changed, changed > 0);
     });
 }

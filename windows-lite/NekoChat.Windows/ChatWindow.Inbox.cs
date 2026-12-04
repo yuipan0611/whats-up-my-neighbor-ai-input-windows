@@ -19,11 +19,12 @@ namespace NekoChat.Windows;
 
 internal sealed record InboxRowView(InboxEntry Entry, string State, bool? Online = null)
 {
-    private static readonly Brush OnlineBrush = Frozen(Color.FromRgb(35, 115, 83)), OfflineDotBrush = Frozen(Color.FromRgb(138, 150, 167)), OfflineTextBrush = Frozen(Color.FromRgb(89, 107, 128));
+    internal static readonly Brush OnlineBrush = Frozen(Color.FromRgb(35, 115, 83)), OfflineDotBrush = Frozen(Color.FromRgb(138, 150, 167)), OfflineTextBrush = Frozen(Color.FromRgb(89, 107, 128));
     private static Brush Frozen(Color color) { var brush = new SolidColorBrush(color); brush.Freeze(); return brush; }
     /// <summary>Classroom presence D-38: green online / grey offline, always with words (DESIGN.md State Has Words).</summary>
     public Visibility DotVisibility => Online is null ? Visibility.Collapsed : Visibility.Visible;
-    public string PresenceText => Online switch { true => "在線", false => "離線", null => "" };
+    public string PresenceText => Online switch { true => LegacyPrefix + "在線", false => LegacyPrefix + "離線", null => "" };
+    private string LegacyPrefix => Entry.LegacyUnread > 0 ? "舊版訊息・" : "";
     public Brush PresenceBrush => Online == true ? OnlineBrush : OfflineTextBrush;
     public string Name => Entry.DisplayName;
     public string Initial => Entry.IsTeacher ? "師" : StringInfoInitial(Entry.DisplayName);
@@ -134,19 +135,29 @@ public partial class ChatWindow
             {
                 var fresh = RowOf(_inbox[i].Entry);
                 if (fresh == _inbox[i]) continue;
-                bool selected = ReferenceEquals(InboxList.SelectedItem, _inbox[i]);
+                bool selected = ReferenceEquals(InboxList.SelectedItem, _inbox[i]), focused = HasKeyboardFocus(InboxList, _inbox[i]);
                 _inbox[i] = fresh;
                 if (selected) InboxList.SelectedItem = fresh;
+                if (focused) RestoreKeyboardFocus(InboxList, fresh);
             }
             if (TeachersList.ItemsSource is InboxRowView[] teachers && teachers.Select(t => RowOf(t.Entry)).ToArray() is var updated && !updated.SequenceEqual(teachers))
             {
                 bool selected = TeachersList.SelectedItem is not null;
+                string? focusedId = teachers.FirstOrDefault(t => HasKeyboardFocus(TeachersList, t))?.Entry.Id;
                 TeachersList.ItemsSource = updated;
                 if (selected) TeachersList.SelectedItem = updated.FirstOrDefault(e => e.Entry.Id == _selected?.Id);
+                if (updated.FirstOrDefault(e => e.Entry.Id == focusedId) is { } focusedRow) RestoreKeyboardFocus(TeachersList, focusedRow);
             }
         }
         finally { _changingSelection = false; }
         UpdateHeader();
+    }
+    private static bool HasKeyboardFocus(ListBox list, object item) => list.ItemContainerGenerator.ContainerFromItem(item) is UIElement { IsKeyboardFocusWithin: true };
+    /// <summary>Replacing a row regenerates its container; put keyboard focus back so a colour change never drops the user's place.</summary>
+    private static void RestoreKeyboardFocus(ListBox list, object item)
+    {
+        list.UpdateLayout();
+        if (list.ItemContainerGenerator.ContainerFromItem(item) is ListBoxItem container) container.Focus();
     }
     private async Task RefreshInboxAsync(bool refreshHistory = false, bool waitForCompletion = false)
     {
@@ -390,6 +401,9 @@ public partial class ChatWindow
     }
     private void UpdateHeader()
     {
+        bool? online = !_showTeacherFiles && _selected is { } current ? OnlineOf(current) : null;
+        HeaderPresenceDot.Visibility = online is null ? Visibility.Collapsed : Visibility.Visible;
+        if (online is { } isOnline) HeaderPresenceDot.Fill = isOnline ? InboxRowView.OnlineBrush : InboxRowView.OfflineDotBrush;
         if (_showTeacherFiles) { ConversationTitle.Text = "課堂檔案"; ConversationMeta.Text = "全班共用 · 老師與同學都能分享"; TrustBanner.Visibility = Visibility.Collapsed; return; }
         ConversationTitle.Text = _selected?.DisplayName ?? "選擇一位同學";
         ConversationMeta.Text = _selected is { } entry ? entry.Removed || entry.Blocked || entry.Endpoint is null ? StateOf(entry) :
@@ -528,23 +542,42 @@ public partial class ChatWindow
     }
     private void UpdatePresenceView()
     {
-        if (_runtime is null || _runtime.Presence is null && _runtime.ClassroomPresence is null) return;
-        var viewport = new Rect(0, 0, InboxList.ActualWidth, InboxList.ActualHeight);
-        var visible = _inbox.Where(r => InboxList.ItemContainerGenerator.ContainerFromItem(r) is FrameworkElement c && c.IsVisible &&
-            Rect.Intersect(viewport, c.TransformToAncestor(InboxList).TransformBounds(new Rect(c.RenderSize))) is { IsEmpty: false, Height: > 0 }).ToArray();
-        if (visible.Length == 0) visible = _inbox.ToArray();
-        bool active = !_stopping && IsVisible && WindowState != WindowState.Minimized && SettingsPane.Visibility != Visibility.Visible;
-        if (_runtime.Presence is { } service)
-            service.SetView(active, visible.Where(r => r.Entry.RosterId is not null).Select(r => r.Entry.RosterId!).ToArray(), _selected?.RosterId);
-        // D-38 PS-06/PS-08/PS-09: visible students plus the pinned teacher rows; blocked, removed and address-less rows are never probed.
-        if (_runtime.ClassroomPresence is { } classroom)
+        if (_runtime?.Presence is { } service)
         {
-            var teachers = TeachersList.ItemsSource as InboxRowView[] ?? [];
-            var endpoints = visible.Concat(teachers).Where(r => r.Online is not null).Select(r => r.Entry.Endpoint!).Distinct(StringComparer.Ordinal).ToArray();
-            classroom.SetView(active, endpoints, _selected is { } selected && OnlineOf(selected) is not null ? selected.Endpoint : null);
+            var viewport = new Rect(0, 0, InboxList.ActualWidth, InboxList.ActualHeight);
+            var rows = _inbox.Where(r => r.Entry.RosterId is not null && InboxList.ItemContainerGenerator.ContainerFromItem(r) is FrameworkElement c && c.IsVisible &&
+                Rect.Intersect(viewport, c.TransformToAncestor(InboxList).TransformBounds(new Rect(c.RenderSize))) is { IsEmpty: false, Height: > 0 }).Select(r => r.Entry.RosterId!).ToArray();
+            if (rows.Length == 0)
+                rows = _inbox.Where(r => r.Entry.RosterId is not null).Select(r => r.Entry.RosterId!).ToArray();
+            service.SetView(IsVisible && WindowState != WindowState.Minimized && SettingsPane.Visibility != Visibility.Visible, rows, _selected?.RosterId);
         }
+        UpdateClassroomPresenceView();
     }
-    private void InboxScrolled(object sender, ScrollChangedEventArgs e) { if (_initializedInbox && e.VerticalChange != 0) UpdatePresenceView(); }
+    private const int PresenceFallbackRows = 12;
+    /// <summary>D-38 PS-06/PS-08/PS-09: only rows on screen (plus the teacher rows when shown) and the open conversation are probed.</summary>
+    private void UpdateClassroomPresenceView()
+    {
+        if (_runtime?.ClassroomPresence is not { } classroom) return;
+        bool active = !_stopping && IsVisible && WindowState != WindowState.Minimized && SettingsPane.Visibility != Visibility.Visible;
+        var endpoints = new List<string>();
+        if (InboxList.IsVisible)
+        {
+            var viewport = new Rect(0, 0, InboxList.ActualWidth, InboxList.ActualHeight);
+            var shown = _inbox.Where(r => InboxList.ItemContainerGenerator.ContainerFromItem(r) is FrameworkElement c && c.IsVisible &&
+                Rect.Intersect(viewport, c.TransformToAncestor(InboxList).TransformBounds(new Rect(c.RenderSize))) is { IsEmpty: false, Height: > 0 }).ToArray();
+            // Containers are not generated until the first layout pass: assume the top of the list is what the user sees.
+            if (shown.Length == 0) shown = _inbox.Take(PresenceFallbackRows).ToArray();
+            endpoints.AddRange(shown.Where(r => r.Online is not null).Select(r => r.Entry.Endpoint!));
+        }
+        if (TeachersList.IsVisible && TeachersList.ItemsSource is InboxRowView[] teachers)
+            endpoints.AddRange(teachers.Where(r => r.Online is not null).Select(r => r.Entry.Endpoint!));
+        string? current = _selected is { } selected && !_showTeacherFiles && OnlineOf(selected) is not null ? selected.Endpoint : null;
+        classroom.SetView(active, endpoints.Distinct(StringComparer.Ordinal).ToArray(), current);
+    }
+    private void InboxScrolled(object sender, ScrollChangedEventArgs e)
+    {
+        if (_initializedInbox && (e.VerticalChange != 0 || e.ExtentHeightChange != 0 || e.ViewportHeightChange != 0)) UpdateClassroomPresenceView();
+    }
     private void ShellSizeChanged(object sender, SizeChangedEventArgs e) { if (_initializedInbox) { UpdateShellLayout(); ViewChanged(); } }
     private void UpdateShellLayout()
     {
