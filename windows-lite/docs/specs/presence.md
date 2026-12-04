@@ -5,7 +5,7 @@
 ## 背景
 
 - 2026-11-03 `9eae3d3` 完成簽章式在線探測；同日 `d9816d4` 依 D-04 改走教室 IP 流程後，簽章 hello 已無法驗證，產品模式的狀態因此改成固定的「在線狀態待確認」（`ChatWindow.Inbox.cs` `StateOf`）。
-- 舊的 `PresenceService` 在產品模式仍會啟動，並送出 signed v2 hello。教室節點對 `signed.v2.*` 一律回 `unsupported_version`（`ClassroomEndpointAdapter.ValidateHead`），所以這些探測只會產生流量，結果不會被採用。
+- 舊的簽章 `PresenceService` 只在封存的簽章 fixture 模式（`ArchivedIdentityFixture` 且有 wire 設定）才會建立；一般產品模式 `ChatRuntime.Presence` 為 `null`，`Presence?.Start()` 不做任何事，所以產品模式目前完全沒有在線偵測。即使送出 signed hello，教室節點也一律回 `unsupported_version`（`ClassroomEndpointAdapter.ValidateHead`），不能拿來用。
 - beta.9 的發布說明寫著「在線狀態（Presence）啟動即探測」，但該版已包含上述隱藏。**目前沒有任何公開版本實際顯示過在線狀態。**
 
 ## 「在線」的意思：App 在背景開著，不等於對方看到
@@ -125,9 +125,9 @@ NekoChat 和一般聊天軟體一樣常駐背景：預設開機啟動（`Setting
 
 ## 舊路徑清理
 
-**PS-14 產品模式不再送簽章探測**
+**PS-14 產品模式不建立簽章探測**
 - Given 產品（教室）模式
-- Then 不啟動舊 `PresenceService` 的 signed v2 探測；改由本規格的教室探測取代
+- Then 維持現況，不建立舊的簽章 `PresenceService`；在線狀態只由本規格的教室探測提供
 - And `ArchivedIdentityFixture` 模式與 `ARCHIVED-SUPERSEDED.md` 列出的 `PresenceChecks`／`PresenceWireChecks` 維持不變，不刪任何既有斷言或凍結向量
 
 ## 診斷
