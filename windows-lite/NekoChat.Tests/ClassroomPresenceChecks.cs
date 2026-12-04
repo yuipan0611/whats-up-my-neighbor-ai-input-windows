@@ -182,18 +182,21 @@ internal static class ClassroomPresenceChecks
         clock.Advance(TimeSpan.FromSeconds(5.1));
         check(postpone.TakeDue(4).Single().Ip == other, "the original schedule still applies");
 
-        // PS-08: only eligible roster rows are tracked; removing a contact forgets it.
-        var eligible = new ClassroomPresenceController(clock, () => 0.5);
-        eligible.SetEligible([other, third]);
-        check(!eligible.ObserveSuccess(selected) && !eligible.IsOnline(selected), "PS-08 a removed/blocked/unknown IP never turns green from passive traffic");
-        eligible.SetView(true, [selected, other], selected);
+        // PS-08: removed/blocked addresses are ignored and forgotten; unknown addresses (new automatic contacts) still count.
+        var excluded = new ClassroomPresenceController(clock, () => 0.5);
+        excluded.SetExcluded([selected]);
+        check(!excluded.ObserveSuccess(selected) && !excluded.IsOnline(selected), "PS-08 a removed or blocked contact never turns green from passive traffic");
+        check(excluded.ObserveSuccess(third) && excluded.IsOnline(third), "a brand-new automatic contact turns green from its first message");
+        excluded.SetView(true, [selected, other], selected);
         clock.Advance(TimeSpan.FromSeconds(5)); // first-show spread (0.5 x 10s)
-        check(eligible.TakeDue(4).Select(t => t.Ip).SequenceEqual([other]), "PS-08 non-eligible rows and selection are never probed");
-        check(eligible.ObserveSuccess(third) && eligible.IsOnline(third), "eligible peers still turn green passively");
-        eligible.SetEligible([other]);
-        check(!eligible.IsOnline(third), "removing a contact forgets its presence");
-        eligible.SetEligible([other, third]);
-        check(!eligible.IsOnline(third), "re-adding a contact starts grey, not from traffic seen while it was removed");
+        check(excluded.TakeDue(4).Select(t => t.Ip).SequenceEqual([other]), "PS-08 excluded rows and selection are never probed");
+        excluded.SetExcluded([selected, third]);
+        check(!excluded.IsOnline(third), "removing a contact forgets its presence");
+        excluded.SetExcluded([selected]);
+        check(!excluded.IsOnline(third), "re-adding a contact starts grey, not from traffic seen before removal");
+        check(excluded.ObserveSuccess(third), "a re-added contact turns green again from new traffic");
+        excluded.Exclude(third);
+        check(!excluded.IsOnline(third) && !excluded.ObserveSuccess(third), "an immediate exclusion forgets the peer and ignores later traffic");
 
         var slots = new ClassroomPresenceController(clock, () => 0.0);
         slots.SetView(true, Enumerable.Range(1, 10).Select(i => "192.168.60." + i), null);

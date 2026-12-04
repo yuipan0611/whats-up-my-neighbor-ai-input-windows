@@ -236,7 +236,12 @@ public partial class ChatWindow
     private void ApplyInboxFilter()
     {
         if (!_initializedInbox || _snapshot is null) return;
-        _runtime?.ClassroomPresence?.SetEligible(_snapshot.Entries.Where(e => !e.Blocked && !e.Removed && e.Endpoint is not null).Select(e => e.Endpoint!));
+        if (_runtime?.ClassroomPresence is { } classroomPresence)
+        {
+            var active = _snapshot.Entries.Where(e => !e.Blocked && !e.Removed && e.Endpoint is not null).Select(e => e.Endpoint!).ToHashSet(StringComparer.Ordinal);
+            classroomPresence.SetExcluded(_snapshot.Entries.Where(e => (e.Blocked || e.Removed) && e.Endpoint is not null && !active.Contains(e.Endpoint)).Select(e => e.Endpoint!));
+        }
+        _presenceViewDeferred = false;
         string query = InboxSearch.Text.Trim(); bool unread = InboxFilter.SelectedIndex == 1; int section=InboxFilter.SelectedIndex;
         var entries = _snapshot.Entries.Where(e => (section==2 ? e.Removed&&!e.Blocked : section==3 ? e.Blocked : !e.IsTeacher&&!e.Removed&&!e.Blocked) && (!unread || e.TotalUnread > 0) && (query.Length == 0 || e.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase) ||
             e.StudentNumber?.Contains(query, StringComparison.OrdinalIgnoreCase) == true || e.Endpoint?.Contains(query, StringComparison.OrdinalIgnoreCase) == true)).OrderBy(e => EndpointSortKey(e.Endpoint));
@@ -570,7 +575,8 @@ public partial class ChatWindow
             if (shown.Length == 0 && _inbox.Count > 0 && !_presenceViewDeferred)
             {
                 _presenceViewDeferred = true;
-                Dispatcher.BeginInvoke(new Action(() => { _presenceViewDeferred = false; if (!_stopping) UpdateClassroomPresenceView(); }), System.Windows.Threading.DispatcherPriority.Loaded);
+                // One retry per list rebuild (ApplyInboxFilter clears the flag); later layout changes arrive through InboxScrolled.
+                Dispatcher.BeginInvoke(new Action(() => { if (!_stopping) UpdateClassroomPresenceView(); }), System.Windows.Threading.DispatcherPriority.Loaded);
             }
             endpoints.AddRange(shown.Where(r => r.Online is not null).Select(r => r.Entry.Endpoint!));
         }

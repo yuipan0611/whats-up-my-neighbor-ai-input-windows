@@ -38,7 +38,7 @@ public sealed class ClassroomPresenceController
     private readonly TimeProvider _clock;
     private readonly Func<double> _random;
     private HashSet<string> _visible = new(StringComparer.Ordinal);
-    private HashSet<string>? _eligible;
+    private HashSet<string> _excluded = new(StringComparer.Ordinal);
     private string? _current;
     private bool _active, _everShown;
     private long _tickets;
@@ -52,19 +52,30 @@ public sealed class ClassroomPresenceController
     public bool Active => _active;
 
     /// <summary>
-    /// PS-08: the roster rows that may show a dot (not removed, not blocked, with an address). Anything else is never probed,
-    /// never turned green by passive traffic, and its cached state is forgotten. Null (the default) means unrestricted.
+    /// PS-08: addresses of removed or blocked contacts (that have no active row). They are never probed or turned green by
+    /// passive traffic, and their cached state is forgotten, so re-adding a contact starts grey. Unknown addresses stay allowed:
+    /// an automatic contact created by its first message turns green from that message.
     /// </summary>
-    public void SetEligible(IEnumerable<string> ips)
+    public void SetExcluded(IEnumerable<string> ips)
     {
         ArgumentNullException.ThrowIfNull(ips);
-        _eligible = ips.Where(ValidIp).ToHashSet(StringComparer.Ordinal);
-        foreach (string ip in _rows.Keys.Where(ip => !_eligible.Contains(ip)).ToArray()) _rows.Remove(ip);
-        _visible.IntersectWith(_eligible);
-        if (_current is not null && !_eligible.Contains(_current)) _current = null;
+        _excluded = ips.Where(ValidIp).ToHashSet(StringComparer.Ordinal);
+        foreach (string ip in _rows.Keys.Where(_excluded.Contains).ToArray()) _rows.Remove(ip);
+        _visible.ExceptWith(_excluded);
+        if (_current is not null && _excluded.Contains(_current)) _current = null;
     }
 
-    private bool Eligible(string ip) => _eligible is null || _eligible.Contains(ip);
+    /// <summary>Excludes one address at once (right after a remove/block commits), ahead of the next full <see cref="SetExcluded"/>.</summary>
+    public void Exclude(string ip)
+    {
+        if (!ValidIp(ip)) return;
+        _excluded.Add(ip);
+        _rows.Remove(ip);
+        _visible.Remove(ip);
+        if (_current == ip) _current = null;
+    }
+
+    private bool Eligible(string ip) => !_excluded.Contains(ip);
 
     /// <summary>Only an IPv4 address in canonical dotted form is tracked; anything else is ignored.</summary>
     public static bool ValidIp(string? ip) =>
@@ -319,10 +330,17 @@ public sealed class ClassroomPresenceService : IAsyncDisposable
         Tick();
     }
 
-    /// <summary>PS-08: limit presence to roster rows that can show a dot; removed or blocked peers are forgotten.</summary>
-    public void SetEligible(IEnumerable<string> ips)
+    /// <summary>PS-08: forget one peer as soon as its removal or block commits.</summary>
+    public void Exclude(string ip)
     {
-        lock (_gate) { if (_stopping) return; _controller.SetEligible(ips); }
+        lock (_gate) { if (_stopping) return; _controller.Exclude(ip); }
+        Publish();
+    }
+
+    /// <summary>PS-08: removed or blocked peers are ignored and forgotten.</summary>
+    public void SetExcluded(IEnumerable<string> ips)
+    {
+        lock (_gate) { if (_stopping) return; _controller.SetExcluded(ips); }
         Publish();
     }
 
