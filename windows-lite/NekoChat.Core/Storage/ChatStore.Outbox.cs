@@ -215,8 +215,19 @@ public sealed partial class ChatStore
     }
 
     private int WakeQueuedTarget(string targetIp) => Write("outbox-wake", ctx => {
-        int changed = ctx.Exec("UPDATE ClassroomOutbox SET nextAttemptUtc=@now WHERE state='queued' AND targetIp=@ip AND nextAttemptUtc>@now" +
-            " AND NOT EXISTS(SELECT 1 FROM ClassroomAttempt a WHERE a.messageId=ClassroomOutbox.messageId AND a.attemptState='unconfirmed')", ("@now", ctx.NowUtc), ("@ip", targetIp));
+        var candidates = new List<(string Id, string Principal)>();
+        using (var cmd = ctx.Make("SELECT messageId,principal FROM ClassroomOutbox WHERE state='queued' AND targetIp=@ip AND nextAttemptUtc>@now" +
+            " AND NOT EXISTS(SELECT 1 FROM ClassroomAttempt a WHERE a.messageId=ClassroomOutbox.messageId AND a.attemptState='unconfirmed')", ("@ip", targetIp), ("@now", ctx.NowUtc)))
+        using (var r = cmd.ExecuteReader()) while (r.Read()) candidates.Add((r.GetString(0), r.GetString(1)));
+        int changed = 0;
+        foreach (var (id, principal) in candidates)
+        {
+            // PS-08/PS-10: only items ClaimOutbox would still send to this address (not blocked, contact not removed or moved),
+            // so a peer going green never makes an item fail early as recipient_changed.
+            bool current = id.StartsWith("download:", StringComparison.Ordinal) ? !Blocked(ctx, targetIp)
+                : ClassroomPrincipalKey.TryParse(principal, out var key) && ClassroomTarget(ctx, key) == targetIp;
+            if (current) changed += ctx.Exec("UPDATE ClassroomOutbox SET nextAttemptUtc=@now WHERE messageId=@id", ("@now", ctx.NowUtc), ("@id", id));
+        }
         return (changed, changed > 0);
     });
 }

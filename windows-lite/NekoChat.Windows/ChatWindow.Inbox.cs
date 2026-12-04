@@ -236,10 +236,12 @@ public partial class ChatWindow
     private void ApplyInboxFilter()
     {
         if (!_initializedInbox || _snapshot is null) return;
+        // PS-08: blocked sources keep their address in the inbox, so the snapshot is the full list. Removed rows have no address:
+        // they never show a dot or get probed, and their queued sends are guarded in the store (WakeOutboxTarget).
         if (_runtime?.ClassroomPresence is { } classroomPresence)
         {
             var active = _snapshot.Entries.Where(e => !e.Blocked && !e.Removed && e.Endpoint is not null).Select(e => e.Endpoint!).ToHashSet(StringComparer.Ordinal);
-            classroomPresence.SetExcluded(_snapshot.Entries.Where(e => (e.Blocked || e.Removed) && e.Endpoint is not null && !active.Contains(e.Endpoint)).Select(e => e.Endpoint!));
+            classroomPresence.SetExcluded(_snapshot.Entries.Where(e => e.Blocked && e.Endpoint is not null && !active.Contains(e.Endpoint)).Select(e => e.Endpoint!));
         }
         _presenceViewDeferred = false;
         string query = InboxSearch.Text.Trim(); bool unread = InboxFilter.SelectedIndex == 1; int section=InboxFilter.SelectedIndex;

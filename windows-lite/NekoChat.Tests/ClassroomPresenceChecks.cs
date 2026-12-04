@@ -5,6 +5,7 @@ using System.Text;
 using NekoChat.Core.Classroom.Transport;
 using NekoChat.Core.Classroom.Wire;
 using NekoChat.Core.Presence;
+using NekoChat.Core.Roster;
 using NekoChat.Core.Storage;
 
 namespace NekoChat.Tests;
@@ -493,6 +494,19 @@ internal static class ClassroomPresenceChecks
             store.FinishOutbox(c, false, true, "lost_ack");
             check(store.ListOutbox().Single(x => x.MessageId == c).State == "queued" && store.ClaimOutbox(c) is null, "lost-ACK item waits on back-off");
             check(store.WakeOutboxTarget("192.168.90.7") == 0 && store.ClaimOutbox(c) is null, "PS-10 going green never fast-tracks an unconfirmed message");
+
+            // PS-08: a removed contact's queued item keeps its back-off (claiming it early would fail it as recipient_changed).
+            const string removedIp = "192.168.90.8";
+            string Token() => RosterImportPreview.ComputeSnapshotToken(store.GetRosterSnapshot());
+            var saved = store.SaveManualRosterEntry(null, new("移除測試", "8", false, removedIp), Token());
+            check(saved.Changed, "fixture: roster contact added");
+            var rostered = ClassroomPrincipalKey.ForRosterEntry(saved.EntryId!);
+            string d = Queue(rostered, "D");
+            FailRepeatedly(d, 5, true);
+            var removal = store.PreviewRosterDelete(saved.EntryId!);
+            check(store.DeleteRosterEntry(saved.EntryId!, removal.SnapshotToken, removal.ToConfirmation()).Changed, "fixture: roster contact removed");
+            check(store.WakeOutboxTarget(removedIp) == 0 && store.ListOutbox().Single(x => x.MessageId == d) is { State: "queued", Error: not "recipient_changed" },
+                "PS-08 going green never wakes a removed contact's queued item");
         }
         finally { try { Directory.Delete(root, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
     }
