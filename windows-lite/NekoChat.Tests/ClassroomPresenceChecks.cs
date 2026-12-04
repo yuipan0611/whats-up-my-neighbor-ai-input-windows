@@ -5,7 +5,6 @@ using System.Text;
 using NekoChat.Core.Classroom.Transport;
 using NekoChat.Core.Classroom.Wire;
 using NekoChat.Core.Presence;
-using NekoChat.Core.Roster;
 using NekoChat.Core.Storage;
 
 namespace NekoChat.Tests;
@@ -67,7 +66,6 @@ internal static class ClassroomPresenceChecks
         await ServiceChecks(Check);
         await ProberChecks(Check);
         await SendCoexistenceChecks(Check);
-        OutboxWakeChecks(Check);
         Console.WriteLine($"Classroom presence checks passed: {checks}.");
         return checks;
     }
@@ -442,71 +440,6 @@ internal static class ClassroomPresenceChecks
             var outcomes = await Task.WhenAll(probes);
             check(during.Success && outcomes.All(o => o == ClassroomProbeOutcome.Online), "PS-03 a send interleaved with concurrent probes succeeds");
             check(receiver.ListClassroomMessages(principal).Items.Count == 2, "both messages stored exactly once");
-        }
-        finally { try { Directory.Delete(root, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
-    }
-
-    /// <summary>PS-10: going green wakes only that peer's queued items; failed or manual items are untouched.</summary>
-    private static void OutboxWakeChecks(Action<bool, string> check)
-    {
-        string root = Path.Combine(Path.GetTempPath(), "neko-presence-outbox-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(root);
-        try
-        {
-            using var store = ChatStore.Open(new(Path.Combine(root, "data")));
-            var online = ClassroomPrincipalKey.ForSourceIp("192.168.90.5");
-            var offline = ClassroomPrincipalKey.ForSourceIp("192.168.90.6");
-            string Queue(ClassroomPrincipalKey principal, string text)
-            {
-                var draft = store.GetClassroomDraftState(principal);
-                store.SaveClassroomDraft(principal, text, draft.Epoch, draft.Revision + 1);
-                return store.EnqueueClassroomMessage(principal, text, draft.Epoch, draft.Revision + 1, 8768);
-            }
-            void FailRepeatedly(string id, int rounds, bool retryable)
-            {
-                for (int i = 0; i < rounds; i++)
-                {
-                    check(store.ClaimOutbox(id, true) is not null, "force claim for backoff setup");
-                    var prepared = store.GetClassroomPreparedSend(id)!;
-                    store.CompleteClassroomAttempt(id, new FailedOutcome("network_error"), null, prepared.TryCount);
-                    store.FinishOutbox(id, false, retryable, "network_error");
-                }
-            }
-            string a = Queue(online, "A");
-            string b = Queue(offline, "B");
-            FailRepeatedly(a, 5, true);
-            FailRepeatedly(b, 5, true);
-            check(store.ClaimOutbox(a) is null && store.ClaimOutbox(b) is null, "both items wait in backoff");
-            check(store.WakeOutboxTarget("192.168.90.5") == 1, "PS-10 wake touches exactly the green peer's queued item");
-            check(store.ClaimOutbox(b) is null, "PS-10 other peers keep their backoff");
-            var claimed = store.ClaimOutbox(a);
-            check(claimed is not null, "PS-10 the green peer's item is claimable at once");
-            var prepared = store.GetClassroomPreparedSend(a)!;
-            store.CompleteClassroomAttempt(a, new FailedOutcome("network_error"), null, prepared.TryCount);
-            store.FinishOutbox(a, false, false, "rejected");
-            check(store.WakeOutboxTarget("192.168.90.5") == 0 && store.ListOutbox().Single(x => x.MessageId == a).State == "failed", "PS-10 a failed (manual) item is never re-sent by going green");
-            check(store.WakeOutboxTarget("192.168.90.77") == 0, "wake for a peer with no queue is a no-op");
-
-            // Lost ACK: the attempt is unconfirmed (the peer may already have it) and the outbox row is back in queued with back-off.
-            var uncertain = ClassroomPrincipalKey.ForSourceIp("192.168.90.7");
-            string c = Queue(uncertain, "C");
-            check(store.ClaimOutbox(c, true) is not null, "claim for lost-ACK setup");
-            store.FinishOutbox(c, false, true, "lost_ack");
-            check(store.ListOutbox().Single(x => x.MessageId == c).State == "queued" && store.ClaimOutbox(c) is null, "lost-ACK item waits on back-off");
-            check(store.WakeOutboxTarget("192.168.90.7") == 0 && store.ClaimOutbox(c) is null, "PS-10 going green never fast-tracks an unconfirmed message");
-
-            // PS-08: a removed contact's queued item keeps its back-off (claiming it early would fail it as recipient_changed).
-            const string removedIp = "192.168.90.8";
-            string Token() => RosterImportPreview.ComputeSnapshotToken(store.GetRosterSnapshot());
-            var saved = store.SaveManualRosterEntry(null, new("移除測試", "8", false, removedIp), Token());
-            check(saved.Changed, "fixture: roster contact added");
-            var rostered = ClassroomPrincipalKey.ForRosterEntry(saved.EntryId!);
-            string d = Queue(rostered, "D");
-            FailRepeatedly(d, 5, true);
-            var removal = store.PreviewRosterDelete(saved.EntryId!);
-            check(store.DeleteRosterEntry(saved.EntryId!, removal.SnapshotToken, removal.ToConfirmation()).Changed, "fixture: roster contact removed");
-            check(store.WakeOutboxTarget(removedIp) == 0 && store.ListOutbox().Single(x => x.MessageId == d) is { State: "queued", Error: not "recipient_changed" },
-                "PS-08 going green never wakes a removed contact's queued item");
         }
         finally { try { Directory.Delete(root, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
     }

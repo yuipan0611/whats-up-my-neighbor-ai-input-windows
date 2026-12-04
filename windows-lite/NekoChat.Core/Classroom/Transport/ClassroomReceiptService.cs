@@ -97,9 +97,6 @@ public sealed class ClassroomReceiptService : IAsyncDisposable
         Pulse();
     }
 
-    /// <summary>Presence PS-10: the peer was just seen online, so pending receipts to it may retry now (same scope as RR-03).</summary>
-    public void Rearm(string ip) => PeerSucceeded(ip);
-
     private void PeerSucceeded(string ip)
     {
         lock (_gate)

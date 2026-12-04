@@ -126,6 +126,7 @@ public partial class ChatWindow
     private void PresenceChanged() => Dispatcher.BeginInvoke(new Action(() => { if (!_stopping) { ApplyInboxFilter(); UpdateHeader(); } }));
     private void ClassroomPresenceChanged() => Dispatcher.BeginInvoke(new Action(() => { if (!_stopping) RefreshPresenceRows(); }));
     private bool _presenceFailed;
+    private IReadOnlyList<string> _removedEndpoints = [];
     /// <summary>
     /// Safety net: presence must never take the app down. Any unexpected error in presence code on the UI thread turns every
     /// dot grey and stops probing for this session; messaging is unaffected.
@@ -146,6 +147,8 @@ public partial class ChatWindow
             if (_runtime?.ClassroomPresence is { } presence) { presence.StateChanged -= ClassroomPresenceChanged; presence.SetView(false, [], null); }
         }
         catch (Exception cleanup) when (DiagnosticFault.Catchable(cleanup)) { }
+        // Repaint so no stale green dot stays on screen: with _presenceFailed set, every row and the header read grey.
+        Dispatcher.BeginInvoke(new Action(() => { if (!_stopping) { ApplyInboxFilter(); UpdateHeader(); } }));
     }
     private void RefreshPresenceRows() => GuardPresence(RefreshPresenceRowsCore);
     private void RefreshPresenceRowsCore()
@@ -208,8 +211,9 @@ public partial class ChatWindow
                 }
                 else
                 {
-                    var crSnapshot = await _runtime.Worker.Run(s => s.GetClassroomInboxSnapshot());
-                    _snapshot = crSnapshot.ToInboxSnapshot();
+                    var loaded = await _runtime.Worker.Run(s => (Inbox: s.GetClassroomInboxSnapshot(), Removed: s.GetRemovedRosterEndpoints()));
+                    _snapshot = loaded.Inbox.ToInboxSnapshot();
+                    _removedEndpoints = loaded.Removed;
                 }
                 if (_stopping) return;
                 var previous = _selected; var current = previous?.Id;
@@ -264,15 +268,15 @@ public partial class ChatWindow
     private void ApplyInboxFilter()
     {
         if (!_initializedInbox || _snapshot is null) return;
-        // PS-08: blocked sources keep their address in the inbox, so the snapshot is the full list. Removed rows have no address:
-        // they never show a dot or get probed, and their queued sends are guarded in the store (WakeOutboxTarget).
+        // PS-08: blocked sources keep their address in the inbox; removed rows project none, so their archived addresses come
+        // from the store with the same refresh. An address that is also an active row (re-added) is not excluded.
         if (_runtime?.ClassroomPresence is { } classroomPresence)
         {
-            var snapshot = _snapshot;
+            var snapshot = _snapshot; var removed = _removedEndpoints;
             GuardPresence(() =>
             {
                 var active = snapshot.Entries.Where(e => !e.Blocked && !e.Removed && e.Endpoint is not null).Select(e => e.Endpoint!).ToHashSet(StringComparer.Ordinal);
-                classroomPresence.SetExcluded(snapshot.Entries.Where(e => e.Blocked && e.Endpoint is not null && !active.Contains(e.Endpoint)).Select(e => e.Endpoint!));
+                classroomPresence.SetExcluded(snapshot.Entries.Where(e => e.Blocked && e.Endpoint is not null).Select(e => e.Endpoint!).Concat(removed).Where(ip => !active.Contains(ip)));
             });
         }
         _presenceViewDeferred = false;

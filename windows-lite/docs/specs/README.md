@@ -13,6 +13,6 @@
 | [teacher.md](teacher.md) | 老師：單一置頂、設為／更換／移除 | 第 1 批 | D-24 |
 | [message-deletion.md](message-deletion.md) | 訊息：本機刪除入口與停用原因 | 第 1 批 | D-26（本機刪除部分） |
 | [read-receipts.md](read-receipts.md) | 已讀：預設開啟、回線補送 | 第 1 批 | D-28 |
-| [presence.md](presence.md) | 在線狀態：綠色在線／灰色離線，依教室 IP 探測、回線續送 | 第 2a 批（E1 精簡版） | D-38（使用者已確認，待 Ben 審查） |
+| [presence.md](presence.md) | 在線狀態：綠色在線／灰色離線，依教室 IP 探測 | 第 2a 批（E1 精簡版） | D-38（使用者已確認，待 Ben 審查） |
 
 第 2 批（profile.v1、presence.v1、recall.v1）的規格在第 1 批完成後另寫，協定規格先經 Ben 審查。E1 在線狀態改以不改協定的精簡版先行（presence.md），不需要 presence.v1；profile.v1、recall.v1 仍待另寫。

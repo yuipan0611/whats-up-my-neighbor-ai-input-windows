@@ -109,8 +109,8 @@ public partial class ChatWindow
             _=>s.SetSourceBlocked(entry.Endpoint!,!entry.Blocked,token)
         });
         if(!result.Changed&&result.Reason!="unchanged"){SetStatus(RosterFailure(result.Reason));return;}
-        // PS-08: stop presence for a newly blocked peer now rather than at the next inbox refresh.
-        if(action=="block"&&!entry.Blocked&&entry.Endpoint is{} gone)GuardPresence(()=>runtime.ClassroomPresence?.Exclude(gone));
+        // PS-08: stop presence for a newly blocked or removed peer now rather than at the next inbox refresh.
+        if((action=="remove"||action=="block"&&!entry.Blocked)&&entry.Endpoint is{} gone)GuardPresence(()=>runtime.ClassroomPresence?.Exclude(gone));
         await runtime.InvalidatePairingAsync("contact_management");
         await SyncTeacherProjectionAsync();ResetRecipientProtocolHints();
         if(action=="remove"){await CompleteContactRemovalAsync(entry.RosterId!);return;}
