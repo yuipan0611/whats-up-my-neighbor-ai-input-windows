@@ -236,6 +236,7 @@ public partial class ChatWindow
     private void ApplyInboxFilter()
     {
         if (!_initializedInbox || _snapshot is null) return;
+        _runtime?.ClassroomPresence?.SetEligible(_snapshot.Entries.Where(e => !e.Blocked && !e.Removed && e.Endpoint is not null).Select(e => e.Endpoint!));
         string query = InboxSearch.Text.Trim(); bool unread = InboxFilter.SelectedIndex == 1; int section=InboxFilter.SelectedIndex;
         var entries = _snapshot.Entries.Where(e => (section==2 ? e.Removed&&!e.Blocked : section==3 ? e.Blocked : !e.IsTeacher&&!e.Removed&&!e.Blocked) && (!unread || e.TotalUnread > 0) && (query.Length == 0 || e.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase) ||
             e.StudentNumber?.Contains(query, StringComparison.OrdinalIgnoreCase) == true || e.Endpoint?.Contains(query, StringComparison.OrdinalIgnoreCase) == true)).OrderBy(e => EndpointSortKey(e.Endpoint));
@@ -407,13 +408,13 @@ public partial class ChatWindow
         if (_showTeacherFiles) { ConversationTitle.Text = "課堂檔案"; ConversationMeta.Text = "全班共用 · 老師與同學都能分享"; TrustBanner.Visibility = Visibility.Collapsed; return; }
         ConversationTitle.Text = _selected?.DisplayName ?? "選擇一位同學";
         ConversationMeta.Text = _selected is { } entry ? entry.Removed || entry.Blocked || entry.Endpoint is null ? StateOf(entry) :
-            PresencePrefix(entry) + (entry.DisplayName == entry.Endpoint ? (entry.IsTeacher ? "老師" : "同學") + " · 一對一聊天" : entry.Endpoint) : "對話紀錄保存在本機";
+            PresencePrefix(online) + (entry.DisplayName == entry.Endpoint ? (entry.IsTeacher ? "老師" : "同學") + " · 一對一聊天" : entry.Endpoint) : "對話紀錄保存在本機";
         bool legacy = CurrentRecipientIsLegacy;
         TrustBanner.Visibility = legacy || History.Rows.Any(r => r.Legacy) ? Visibility.Visible : Visibility.Collapsed;
         TrustBannerText.Text = legacy ? MessageLimitPolicy.LegacyTooLargeNotice + "。傳送前會重新確認版本；舊版確認不代表已儲存或已讀。" :
             _runtime?.ArchivedIdentityFixture == true ? "含舊版・未驗證訊息；位址或名單名稱不代表身分。" : "含舊版訊息；舊版確認不代表對方已儲存或已讀。";
     }
-    private string PresencePrefix(InboxEntry entry) => OnlineOf(entry) switch { true => "在線 · ", false => "離線 · ", null => "" };
+    private static string PresencePrefix(bool? online) => online switch { true => "在線 · ", false => "離線 · ", null => "" };
     private async Task LoadHistoryAsync(bool older, bool reset, long? focusSequence = null)
     {
         if (_runtime is null || _selected is not { } entry) return;
@@ -553,7 +554,7 @@ public partial class ChatWindow
         }
         UpdateClassroomPresenceView();
     }
-    private const int PresenceFallbackRows = 12;
+    private bool _presenceViewDeferred;
     /// <summary>D-38 PS-06/PS-08/PS-09: only rows on screen (plus the teacher rows when shown) and the open conversation are probed.</summary>
     private void UpdateClassroomPresenceView()
     {
@@ -565,8 +566,12 @@ public partial class ChatWindow
             var viewport = new Rect(0, 0, InboxList.ActualWidth, InboxList.ActualHeight);
             var shown = _inbox.Where(r => InboxList.ItemContainerGenerator.ContainerFromItem(r) is FrameworkElement c && c.IsVisible &&
                 Rect.Intersect(viewport, c.TransformToAncestor(InboxList).TransformBounds(new Rect(c.RenderSize))) is { IsEmpty: false, Height: > 0 }).ToArray();
-            // Containers are not generated until the first layout pass: assume the top of the list is what the user sees.
-            if (shown.Length == 0) shown = _inbox.Take(PresenceFallbackRows).ToArray();
+            // Containers are not generated until the first layout pass: look again once WPF knows which rows fit.
+            if (shown.Length == 0 && _inbox.Count > 0 && !_presenceViewDeferred)
+            {
+                _presenceViewDeferred = true;
+                Dispatcher.BeginInvoke(new Action(() => { _presenceViewDeferred = false; if (!_stopping) UpdateClassroomPresenceView(); }), System.Windows.Threading.DispatcherPriority.Loaded);
+            }
             endpoints.AddRange(shown.Where(r => r.Online is not null).Select(r => r.Entry.Endpoint!));
         }
         if (TeachersList.IsVisible && TeachersList.ItemsSource is InboxRowView[] teachers)

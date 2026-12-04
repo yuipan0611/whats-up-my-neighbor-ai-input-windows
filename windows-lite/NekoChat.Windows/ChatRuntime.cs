@@ -56,6 +56,7 @@ internal sealed class ChatRuntime : IAsyncDisposable
     private readonly object _presenceWakeGate = new();
     private Task _presenceWake = Task.CompletedTask;
     private bool _presenceWakeStopped;
+    private readonly HashSet<string> _presenceWakePending = new(StringComparer.Ordinal);
     internal ReadReceiptService? Receipts { get; }
     internal ClassroomReceiptService? ClassroomReceipts { get; }
     internal IdentityRecoveryFlow? IdentityRecovery { get; }
@@ -188,11 +189,14 @@ internal sealed class ChatRuntime : IAsyncDisposable
         lock (_presenceWakeGate)
         {
             if (_presenceWakeStopped) return;
+            if (!_presenceWakePending.Add(ip)) return;
             _presenceWake = _presenceWake.ContinueWith(_ => WakeAfterPresence(ip), CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
         }
     }
     private void WakeAfterPresence(string ip)
     {
+        // Shutdown drains this chain: skip work queued before it started so exit never waits on many writer transactions.
+        lock (_presenceWakeGate) { _presenceWakePending.Remove(ip); if (_presenceWakeStopped) return; }
         try { _store.WakeOutboxTarget(ip); ClassroomReceipts?.Rearm(ip); }
         catch (Exception) { /* best effort: the normal outbox and receipt back-off still applies */ }
     }

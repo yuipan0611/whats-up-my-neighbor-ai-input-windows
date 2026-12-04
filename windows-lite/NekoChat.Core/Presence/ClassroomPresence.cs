@@ -38,6 +38,7 @@ public sealed class ClassroomPresenceController
     private readonly TimeProvider _clock;
     private readonly Func<double> _random;
     private HashSet<string> _visible = new(StringComparer.Ordinal);
+    private HashSet<string>? _eligible;
     private string? _current;
     private bool _active, _everShown;
     private long _tickets;
@@ -50,6 +51,21 @@ public sealed class ClassroomPresenceController
 
     public bool Active => _active;
 
+    /// <summary>
+    /// PS-08: the roster rows that may show a dot (not removed, not blocked, with an address). Anything else is never probed,
+    /// never turned green by passive traffic, and its cached state is forgotten. Null (the default) means unrestricted.
+    /// </summary>
+    public void SetEligible(IEnumerable<string> ips)
+    {
+        ArgumentNullException.ThrowIfNull(ips);
+        _eligible = ips.Where(ValidIp).ToHashSet(StringComparer.Ordinal);
+        foreach (string ip in _rows.Keys.Where(ip => !_eligible.Contains(ip)).ToArray()) _rows.Remove(ip);
+        _visible.IntersectWith(_eligible);
+        if (_current is not null && !_eligible.Contains(_current)) _current = null;
+    }
+
+    private bool Eligible(string ip) => _eligible is null || _eligible.Contains(ip);
+
     /// <summary>Only an IPv4 address in canonical dotted form is tracked; anything else is ignored.</summary>
     public static bool ValidIp(string? ip) =>
         ip is not null && IPAddress.TryParse(ip, out var address) && address.AddressFamily == AddressFamily.InterNetwork && address.ToString() == ip;
@@ -58,8 +74,8 @@ public sealed class ClassroomPresenceController
     public void SetView(bool active, IEnumerable<string> visibleIps, string? currentIp)
     {
         ArgumentNullException.ThrowIfNull(visibleIps);
-        if (!ValidIp(currentIp)) currentIp = null;
-        var visible = visibleIps.Where(ValidIp).ToHashSet(StringComparer.Ordinal);
+        if (!ValidIp(currentIp) || !Eligible(currentIp!)) currentIp = null;
+        var visible = visibleIps.Where(ip => ValidIp(ip) && Eligible(ip)).ToHashSet(StringComparer.Ordinal);
         if (currentIp is not null) visible.Add(currentIp);
         long now = _clock.GetTimestamp();
         bool firstShow = active && !_everShown;
@@ -122,14 +138,15 @@ public sealed class ClassroomPresenceController
     /// <summary>PS-05: the peer reached us (or our own send hello succeeded), so it is online now. Returns true on grey-to-green.</summary>
     public bool ObserveSuccess(string ip)
     {
-        if (!ValidIp(ip)) return false;
+        if (!ValidIp(ip) || !Eligible(ip)) return false;
         long now = _clock.GetTimestamp();
         var row = Get(ip, now);
-        bool wasOnline = IsOnline(ip, row, now);
+        bool wasOnline = IsOnline(ip, row, now), wasSlow = row.Failures >= FailuresBeforeSlow;
         row.LastSuccess = now; row.Failures = 0;
         long next = now + Ticks(Jitter(Interval(ip == _current)));
-        // A fresh success replaces any slow (120s) back-off so a peer that is still online is re-checked before its TTL ends.
-        if (row.Ticket is null) row.NextDue = next;
+        // PS-05: passive evidence only postpones the next probe; it replaces a slow (120s) back-off so a peer that is still
+        // online is re-checked before its TTL ends.
+        if (row.Ticket is null && (wasSlow || row.NextDue < next)) row.NextDue = next;
         Trim();
         return !wasOnline;
     }
@@ -302,6 +319,13 @@ public sealed class ClassroomPresenceService : IAsyncDisposable
         Tick();
     }
 
+    /// <summary>PS-08: limit presence to roster rows that can show a dot; removed or blocked peers are forgotten.</summary>
+    public void SetEligible(IEnumerable<string> ips)
+    {
+        lock (_gate) { if (_stopping) return; _controller.SetEligible(ips); }
+        Publish();
+    }
+
     public void ObserveSuccess(string ip)
     {
         bool cameOnline;
@@ -392,7 +416,9 @@ public sealed class ClassroomPresenceService : IAsyncDisposable
             if (_disposal is null)
             {
                 _stopping = true;
-                _disposal = DisposeCoreAsync(_running.ToArray());
+                var running = _running.ToArray();
+                // Run off the caller's context: OnExit waits synchronously on the WPF dispatcher.
+                _disposal = Task.Run(() => DisposeCoreAsync(running));
             }
             return new ValueTask(_disposal);
         }
@@ -400,7 +426,6 @@ public sealed class ClassroomPresenceService : IAsyncDisposable
 
     private async Task DisposeCoreAsync(Task[] running)
     {
-        await Task.Yield();
         await _lifetime.CancelAsync().ConfigureAwait(false);
         try { await _loop.ConfigureAwait(false); } catch (OperationCanceledException) { }
         try { await Task.WhenAll(running).ConfigureAwait(false); } catch (Exception) { }

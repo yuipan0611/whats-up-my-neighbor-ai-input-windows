@@ -168,6 +168,33 @@ internal static class ClassroomPresenceChecks
         clock.Advance(TimeSpan.FromSeconds(30));
         check(!hide.IsOnline(selected), "PS-06 TTL keeps running while hidden");
 
+        // PS-05: passive evidence only postpones; it never pulls a scheduled probe earlier.
+        double roll = 0.0;
+        var postpone = new ClassroomPresenceController(clock, () => roll);
+        postpone.SetView(true, [other], null);
+        roll = 1.0;
+        postpone.Complete(postpone.TakeDue(4).Single(), ClassroomProbeOutcome.Online); // next probe in 36s (30s +20%)
+        roll = 0.0;
+        clock.Advance(TimeSpan.FromSeconds(1));
+        postpone.ObserveSuccess(other); // a fresh 24s interval would land at 25s
+        clock.Advance(TimeSpan.FromSeconds(30));
+        check(postpone.TakeDue(4).Count == 0, "PS-05 a passive hello never brings the next probe forward");
+        clock.Advance(TimeSpan.FromSeconds(5.1));
+        check(postpone.TakeDue(4).Single().Ip == other, "the original schedule still applies");
+
+        // PS-08: only eligible roster rows are tracked; removing a contact forgets it.
+        var eligible = new ClassroomPresenceController(clock, () => 0.5);
+        eligible.SetEligible([other, third]);
+        check(!eligible.ObserveSuccess(selected) && !eligible.IsOnline(selected), "PS-08 a removed/blocked/unknown IP never turns green from passive traffic");
+        eligible.SetView(true, [selected, other], selected);
+        clock.Advance(TimeSpan.FromSeconds(5)); // first-show spread (0.5 x 10s)
+        check(eligible.TakeDue(4).Select(t => t.Ip).SequenceEqual([other]), "PS-08 non-eligible rows and selection are never probed");
+        check(eligible.ObserveSuccess(third) && eligible.IsOnline(third), "eligible peers still turn green passively");
+        eligible.SetEligible([other]);
+        check(!eligible.IsOnline(third), "removing a contact forgets its presence");
+        eligible.SetEligible([other, third]);
+        check(!eligible.IsOnline(third), "re-adding a contact starts grey, not from traffic seen while it was removed");
+
         var slots = new ClassroomPresenceController(clock, () => 0.0);
         slots.SetView(true, Enumerable.Range(1, 10).Select(i => "192.168.60." + i), null);
         check(slots.TakeDue(4).Count == 4 && slots.TakeDue(2).Count == 2 && slots.TakeDue(0).Count == 0, "TakeDue never issues more than the free slots");

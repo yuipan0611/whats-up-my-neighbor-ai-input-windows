@@ -202,7 +202,19 @@ public sealed partial class ChatStore
     /// Presence PS-10: retry queued sends to one IP now. A queued message whose last attempt is <c>unconfirmed</c> (the peer may
     /// already have it, e.g. lost ACK) is left on its normal back-off; failed/cancelled rows are never touched.
     /// </summary>
-    public int WakeOutboxTarget(string targetIp) => Write("outbox-wake", ctx => {
+    public int WakeOutboxTarget(string targetIp)
+    {
+        // Most peers that come online have nothing queued: check on the read connection first and skip the writer.
+        bool any = Read(c => {
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = "SELECT EXISTS(SELECT 1 FROM ClassroomOutbox WHERE state='queued' AND targetIp=@ip)";
+            cmd.Parameters.AddWithValue("@ip", targetIp);
+            return cmd.ExecuteScalar() is long found && found == 1;
+        });
+        return any ? WakeQueuedTarget(targetIp) : 0;
+    }
+
+    private int WakeQueuedTarget(string targetIp) => Write("outbox-wake", ctx => {
         int changed = ctx.Exec("UPDATE ClassroomOutbox SET nextAttemptUtc=@now WHERE state='queued' AND targetIp=@ip AND nextAttemptUtc>@now" +
             " AND NOT EXISTS(SELECT 1 FROM ClassroomAttempt a WHERE a.messageId=ClassroomOutbox.messageId AND a.attemptState='unconfirmed')", ("@now", ctx.NowUtc), ("@ip", targetIp));
         return (changed, changed > 0);
