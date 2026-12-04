@@ -125,7 +125,30 @@ public partial class ChatWindow
     internal void DataChanged() { if (!_stopping) _ = RefreshInboxAsync(refreshHistory: true); }
     private void PresenceChanged() => Dispatcher.BeginInvoke(new Action(() => { if (!_stopping) { ApplyInboxFilter(); UpdateHeader(); } }));
     private void ClassroomPresenceChanged() => Dispatcher.BeginInvoke(new Action(() => { if (!_stopping) RefreshPresenceRows(); }));
-    private void RefreshPresenceRows()
+    private bool _presenceFailed;
+    /// <summary>
+    /// Safety net: presence must never take the app down. Any unexpected error in presence code on the UI thread turns every
+    /// dot grey and stops probing for this session; messaging is unaffected.
+    /// </summary>
+    private void GuardPresence(Action action)
+    {
+        if (_presenceFailed) return;
+        try { action(); }
+        catch (Exception error) when (DiagnosticFault.Catchable(error)) { DisablePresence(error); }
+    }
+    private void DisablePresence(Exception error)
+    {
+        if (_presenceFailed) return;
+        _presenceFailed = true;
+        try
+        {
+            _runtime?.Diagnostics.Record(DiagnosticStage.UiRefresh, DiagnosticOutcome.Failed, error: error);
+            if (_runtime?.ClassroomPresence is { } presence) { presence.StateChanged -= ClassroomPresenceChanged; presence.SetView(false, [], null); }
+        }
+        catch (Exception cleanup) when (DiagnosticFault.Catchable(cleanup)) { }
+    }
+    private void RefreshPresenceRows() => GuardPresence(RefreshPresenceRowsCore);
+    private void RefreshPresenceRowsCore()
     {
         if (!_initializedInbox || _snapshot is null) return;
         _changingSelection = true;
@@ -230,8 +253,13 @@ public partial class ChatWindow
         return entry.Pairing == PairingState.Paired ? "已配對／在線未知" : entry.PeerId is null && entry.LegacyUnread > 0 ? "舊版・未驗證" : "尚未確認身分與 App 狀態";
     }
     /// <summary>D-38 PS-08/PS-12: a dot only for reachable contacts in product mode; blocked, removed and address-less rows keep their text.</summary>
-    private bool? OnlineOf(InboxEntry entry) =>
-        _runtime is { ArchivedIdentityFixture: false, ClassroomPresence: { } presence } && !entry.Blocked && !entry.Removed && entry.Endpoint is { } ip ? presence.IsOnline(ip) : null;
+    private bool? OnlineOf(InboxEntry entry)
+    {
+        if (_runtime is not { ArchivedIdentityFixture: false, ClassroomPresence: { } presence } || entry.Blocked || entry.Removed || entry.Endpoint is not { } ip) return null;
+        if (_presenceFailed) return false;
+        try { return presence.IsOnline(ip); }
+        catch (Exception error) when (DiagnosticFault.Catchable(error)) { DisablePresence(error); return false; }
+    }
     private InboxRowView RowOf(InboxEntry entry) => new(entry, StateOf(entry), OnlineOf(entry));
     private void ApplyInboxFilter()
     {
@@ -240,8 +268,12 @@ public partial class ChatWindow
         // they never show a dot or get probed, and their queued sends are guarded in the store (WakeOutboxTarget).
         if (_runtime?.ClassroomPresence is { } classroomPresence)
         {
-            var active = _snapshot.Entries.Where(e => !e.Blocked && !e.Removed && e.Endpoint is not null).Select(e => e.Endpoint!).ToHashSet(StringComparer.Ordinal);
-            classroomPresence.SetExcluded(_snapshot.Entries.Where(e => e.Blocked && e.Endpoint is not null && !active.Contains(e.Endpoint)).Select(e => e.Endpoint!));
+            var snapshot = _snapshot;
+            GuardPresence(() =>
+            {
+                var active = snapshot.Entries.Where(e => !e.Blocked && !e.Removed && e.Endpoint is not null).Select(e => e.Endpoint!).ToHashSet(StringComparer.Ordinal);
+                classroomPresence.SetExcluded(snapshot.Entries.Where(e => e.Blocked && e.Endpoint is not null && !active.Contains(e.Endpoint)).Select(e => e.Endpoint!));
+            });
         }
         _presenceViewDeferred = false;
         string query = InboxSearch.Text.Trim(); bool unread = InboxFilter.SelectedIndex == 1; int section=InboxFilter.SelectedIndex;
@@ -563,7 +595,8 @@ public partial class ChatWindow
     }
     private bool _presenceViewDeferred;
     /// <summary>D-38 PS-06/PS-08/PS-09: only rows on screen (plus the teacher rows when shown) and the open conversation are probed.</summary>
-    private void UpdateClassroomPresenceView()
+    private void UpdateClassroomPresenceView() => GuardPresence(UpdateClassroomPresenceViewCore);
+    private void UpdateClassroomPresenceViewCore()
     {
         if (_runtime?.ClassroomPresence is not { } classroom) return;
         bool active = !_stopping && IsVisible && WindowState != WindowState.Minimized && SettingsPane.Visibility != Visibility.Visible;

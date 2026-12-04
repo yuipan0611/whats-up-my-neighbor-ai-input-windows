@@ -110,7 +110,7 @@ public partial class ChatWindow
         });
         if(!result.Changed&&result.Reason!="unchanged"){SetStatus(RosterFailure(result.Reason));return;}
         // PS-08: stop presence for a newly blocked peer now rather than at the next inbox refresh.
-        if(action=="block"&&!entry.Blocked&&entry.Endpoint is{} gone)runtime.ClassroomPresence?.Exclude(gone);
+        if(action=="block"&&!entry.Blocked&&entry.Endpoint is{} gone)GuardPresence(()=>runtime.ClassroomPresence?.Exclude(gone));
         await runtime.InvalidatePairingAsync("contact_management");
         await SyncTeacherProjectionAsync();ResetRecipientProtocolHints();
         if(action=="remove"){await CompleteContactRemovalAsync(entry.RosterId!);return;}
