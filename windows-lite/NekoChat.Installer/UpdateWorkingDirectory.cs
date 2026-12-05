@@ -1,3 +1,5 @@
+using System.IO;
+
 namespace NekoChat.Installer;
 
 internal static class UpdateWorkingDirectory
