@@ -126,7 +126,14 @@ public partial class ChatWindow
     private void PresenceChanged() => Dispatcher.BeginInvoke(new Action(() => { if (!_stopping) { ApplyInboxFilter(); UpdateHeader(); } }));
     private void ClassroomPresenceChanged() => Dispatcher.BeginInvoke(new Action(() => { if (!_stopping) RefreshPresenceRows(); }));
     private bool _presenceFailed;
-    private IReadOnlyList<string> _removedEndpoints = [];
+    /// <summary>PS-08: archived (removed) addresses from the last inbox refresh, plus peers removed or blocked since then.</summary>
+    private IReadOnlyList<string> _excludedEndpoints = [];
+    /// <summary>PS-08: keep a just-removed or just-blocked peer excluded until the next refresh reloads the store's list.</summary>
+    private void ExcludeFromPresence(string ip)
+    {
+        _excludedEndpoints = [.. _excludedEndpoints, ip];
+        GuardPresence(() => _runtime?.ClassroomPresence?.Exclude(ip));
+    }
     /// <summary>
     /// Safety net: presence must never take the app down. Any unexpected error in presence code on the UI thread turns every
     /// dot grey and stops probing for this session; messaging is unaffected.
@@ -213,7 +220,7 @@ public partial class ChatWindow
                 {
                     var loaded = await _runtime.Worker.Run(s => (Inbox: s.GetClassroomInboxSnapshot(), Removed: s.GetRemovedRosterEndpoints()));
                     _snapshot = loaded.Inbox.ToInboxSnapshot();
-                    _removedEndpoints = loaded.Removed;
+                    _excludedEndpoints = loaded.Removed;
                 }
                 if (_stopping) return;
                 var previous = _selected; var current = previous?.Id;
@@ -272,7 +279,7 @@ public partial class ChatWindow
         // from the store with the same refresh. An address that is also an active row (re-added) is not excluded.
         if (_runtime?.ClassroomPresence is { } classroomPresence)
         {
-            var snapshot = _snapshot; var removed = _removedEndpoints;
+            var snapshot = _snapshot; var removed = _excludedEndpoints;
             GuardPresence(() =>
             {
                 var active = snapshot.Entries.Where(e => !e.Blocked && !e.Removed && e.Endpoint is not null).Select(e => e.Endpoint!).ToHashSet(StringComparer.Ordinal);
@@ -734,8 +741,10 @@ public partial class ChatWindow
             if (ContactPrompt("只從這台電腦的名單移除，歷史會保留在封存區，不會封鎖對方。", "移除聯絡人", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
             await FlushDraftsAsync();
             await _runtime.InvalidatePairingAsync("roster_delete");
+            string? removedIp = _snapshot?.Entries.FirstOrDefault(e => e.RosterId == id)?.Endpoint;
             var result = await _runtime.Worker.Run(s => s.DeleteRosterEntry(id, preview.SnapshotToken, preview.ToConfirmation()));
             if (!result.Changed) { SetStorageNotice(RosterFailure(result.Reason)); return; }
+            if (removedIp is not null) ExcludeFromPresence(removedIp);
             await SyncTeacherProjectionAsync();await LoadManualFormAsync(null); _runtime.Presence?.Refresh(); ResetRecipientProtocolHints(); await CompleteContactRemovalAsync(id);
         }
         catch (Exception ex) { ShowStorageError(ex); }
