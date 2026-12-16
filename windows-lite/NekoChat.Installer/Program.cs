@@ -20,6 +20,7 @@ internal static class Program
         if(args.Length==2 && args[0]=="--smoke-install")return Smoke(args[1]);
         if(args.Length>=1 && args[0]=="--apply-update")
         {
+            UpdateWorkingDirectory.LeaveInstallFolder();
             int waitPid = 0;
             bool restart = false;
             for(int i = 1; i < args.Length; i++)
@@ -30,6 +31,7 @@ internal static class Program
             return ApplyUpdateHeadless(waitPid, restart);
         }
         if(args.Length!=0)return 2;
+        UpdateWorkingDirectory.LeaveInstallFolder();
         using var gate=new Mutex(true,"Local\\NekoChat.WindowsLite.Installer",out bool acquired);
         if(!acquired){MessageBox.Show("另一個 NekoChat 安裝程式正在執行。","NekoChat");return 1;}
         var app=new Application();
@@ -243,6 +245,16 @@ internal static class Program
             {fresh.AcceptLaunch(folder=>StartSmoke(folder,"fresh-startup"));installed=fresh.Destination;}
             File.WriteAllText(Path.Combine(installed,"user-artwork-sentinel.txt"),"preserve-test-only-artwork");
             var settings=Path.Combine(root,"settings-sentinel.txt");File.WriteAllText(settings,"preserve-test-only-settings");
+            // Reproduce the in-app update handoff: the installer inherits the install folder as its
+            // current directory, which blocks moving that folder until the installer leaves it.
+            Directory.SetCurrentDirectory(installed);
+            bool blocked=false;
+            try{using var stuck=InstallAt(parent,recovery);}
+            catch(Exception ex)when(ex is IOException or UnauthorizedAccessException){blocked=true;}
+            UpdateWorkingDirectory.LeaveInstallFolder();
+            if(!blocked)throw new IOException("Install folder as current directory did not block the upgrade");
+            if(!PayloadArchive.RequiredFiles.All(f=>File.Exists(Path.Combine(installed,f))) || Directory.GetDirectories(parent,".nekochat-*").Length!=0)
+                throw new IOException("Blocked upgrade did not leave the original install intact");
             using(var upgrade=InstallAt(parent,recovery))
             {
                 var result=upgrade.AcceptLaunch(folder=>StartSmoke(folder,"startup"));
@@ -255,7 +267,7 @@ internal static class Program
                 throw new IOException("Upgrade did not preserve custom artwork/settings");
             var shortcut=Path.Combine(root,"NekoChat Test.lnk");CreateShortcut(installed,shortcut);
             if(!File.Exists(shortcut))throw new IOException("Shortcut creation failed");
-            File.WriteAllText(Path.Combine(root,"result.txt"),"PASS: single-file setup checksum, fresh install, transactional upgrade, successful-launch old-file cleanup, preserved custom artwork/settings, Start menu shortcut mechanism and actual installed App startup; no external Python/.NET installation or config edits.");return 0;
+            File.WriteAllText(Path.Combine(root,"result.txt"),"PASS: single-file setup checksum, fresh install, update handoff leaves inherited install-folder working directory, transactional upgrade, successful-launch old-file cleanup, preserved custom artwork/settings, Start menu shortcut mechanism and actual installed App startup; no external Python/.NET installation or config edits.");return 0;
         }catch(Exception ex){File.WriteAllText(Path.Combine(root,"result.txt"),"FAIL: "+ex.GetType().Name+" "+ex.Message);return 1;}
     }
 }
