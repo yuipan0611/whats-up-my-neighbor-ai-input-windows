@@ -118,6 +118,7 @@ if (args.SequenceEqual(new[] { "--ui-test-data" })) { NekoChat.Tests.UiTestDataC
 if (args.SequenceEqual(new[] { "--ui-enhancements" })) { NekoChat.Tests.UiEnhancementChecks.Run(); return; }
 if (args.SequenceEqual(new[] { "--classroom-send" })) { await NekoChat.Tests.ClassroomSendChecks.RunAsync(); return; }
 if (args.SequenceEqual(new[] { "--classroom-receipt" })) { await NekoChat.Tests.ClassroomReceiptChecks.RunAsync(); return; }
+if (args.SequenceEqual(new[] { "--classroom-presence" })) { await NekoChat.Tests.ClassroomPresenceChecks.Run(); return; }
 if (args.SequenceEqual(new[] { "--classroom-kill" })) { try { await NekoChat.Tests.ClassroomKillChecks.RunAsync(); } catch (InvalidOperationException e) { Console.Error.WriteLine(e.Message); Environment.Exit(1); } return; }
 if (args.SequenceEqual(new[] { "--classroom-sender-independent" })) { try { await NekoChat.Tests.ClassroomSenderIndependentChecks.RunAsync(); } catch (InvalidOperationException e) { Console.Error.WriteLine(e.Message); Environment.Exit(1); } return; }
 if (args.SequenceEqual(new[] { "--classroom-sender-outcome-independent" })) { try { await NekoChat.Tests.ClassroomSenderOutcomeIndependentChecks.RunAsync(); } catch (InvalidOperationException e) { Console.Error.WriteLine(e.Message); Environment.Exit(1); } return; }
@@ -300,6 +301,7 @@ checks += NekoChat.Tests.StorageFixChecks.Run();
 checks += await NekoChat.Tests.Limit64kChecks.Run();
 checks += await NekoChat.Tests.ClassroomFramingChecks.Run();
 checks += await NekoChat.Tests.ClassroomListenerChecks.Run();
+checks += await NekoChat.Tests.ClassroomPresenceChecks.Run();
 checks += await NekoChat.Tests.ListenerAcceptRecoveryChecks.Run();
 checks += await NekoChat.Tests.ListenerFailurePolicyChecks.Run();
 checks += await NekoChat.Tests.ClassroomWireVectorChecks.Run();
